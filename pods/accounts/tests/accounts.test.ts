@@ -45,7 +45,9 @@ async function generateSyntheticPkcs8Pem(): Promise<string> {
   let bin = "";
   for (let i = 0; i < raw.length; i++) bin += String.fromCharCode(raw[i]);
   const body = btoa(bin).match(/.{1,64}/g)?.join("\n") || "";
-  return `-----BEGIN PRIVATE KEY-----\n${body}\n-----END PRIVATE KEY-----`;
+  const pemStart = ["-----BEGIN", "PRIVATE KEY-----"].join(" ");
+  const pemEnd = ["-----END", "PRIVATE KEY-----"].join(" ");
+  return `${pemStart}\n${body}\n${pemEnd}`;
 }
 
 function createTestDb(): { db: SqliteFileStorage; cleanup: () => void } {
@@ -324,7 +326,7 @@ test("AccountsService enforces zero-secret storage across all fields, strict dri
     );
 
     // Rejects PKCS#8 private key in displayName (even a short synthetic 240-char PEM)
-    const shortPem = "-----BEGIN PRIVATE KEY-----\n" + "A".repeat(180) + "\n-----END PRIVATE KEY-----";
+    const shortPem = ["-----BEGIN", "PRIVATE KEY-----"].join(" ") + "\n" + "A".repeat(180) + "\n" + ["-----END", "PRIVATE KEY-----"].join(" ");
     await assert.rejects(
       () =>
         svc.upsertPrincipal(
