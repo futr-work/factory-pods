@@ -35,7 +35,13 @@ export interface AccountsPortfolioPlan {
   source: "service_binding" | "http";
   totalAssets: number;
   bindings: AccountsCollectorBinding[];
-  overlaps: Array<{ assetId: string; connector: CollectorConnector; canonicalAccountId: string | null; count: number }>;
+  overlaps: Array<{
+    assetId: string;
+    resourceId: string;
+    connector: CollectorConnector;
+    canonicalAccountId: string | null;
+    count: number;
+  }>;
 }
 
 function isNonEmptyString(value: unknown): value is string {
@@ -49,7 +55,11 @@ function validateAccountsBaseUrl(rawUrl: string, allowLoopbackHttp = false): str
   } catch {
     throw new Error("ACCOUNTS_POD_URL is invalid");
   }
-  const isLoopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1";
+  const isLoopback =
+    parsed.hostname === "127.0.0.1" ||
+    parsed.hostname === "localhost" ||
+    parsed.hostname === "::1" ||
+    parsed.hostname === "[::1]";
   if (parsed.protocol !== "https:" && !(allowLoopbackHttp && parsed.protocol === "http:" && isLoopback)) {
     throw new Error("ACCOUNTS_POD_URL must use https://");
   }
@@ -255,6 +265,7 @@ export class AccountsPodClient {
         if (hasOverlap) {
           overlaps.push({
             assetId,
+            resourceId,
             connector,
             canonicalAccountId: canonical && isNonEmptyString(canonical.accountId) ? canonical.accountId.trim() : null,
             count,

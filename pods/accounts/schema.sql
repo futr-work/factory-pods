@@ -174,6 +174,7 @@ CREATE TABLE IF NOT EXISTS acc_oauth_sessions (
   redirect_uri TEXT NOT NULL,
   scopes_json TEXT NOT NULL DEFAULT '[]',
   target_vault_uri TEXT NOT NULL,
+  client_secret_vault_uri TEXT,
   state_sha256 TEXT NOT NULL,
   code_challenge TEXT NOT NULL,
   code_challenge_method TEXT NOT NULL DEFAULT 'S256',

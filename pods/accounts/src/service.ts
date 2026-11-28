@@ -324,7 +324,8 @@ function mapEnrichedBinding(row: any): EnrichedBindingView {
 function mapOAuthSession(row: any, now = Date.now()): OAuthSessionRecord {
   const rawStatus = String(row.status || "pending") as OAuthSessionStatus;
   const expiresAt = Number(row.expires_at);
-  const effectiveStatus: OAuthSessionStatus = rawStatus === "pending" && expiresAt < now ? "expired" : rawStatus;
+  const effectiveStatus: OAuthSessionStatus =
+    (rawStatus === "pending" || rawStatus === "completing") && expiresAt < now ? "expired" : rawStatus;
   return {
     tenantId: String(row.tenant_id),
     sessionId: String(row.session_id),
@@ -336,6 +337,7 @@ function mapOAuthSession(row: any, now = Date.now()): OAuthSessionRecord {
     redirectUri: String(row.redirect_uri),
     scopes: parseJsonArraySafe(row.scopes_json),
     targetVaultUri: String(row.target_vault_uri),
+    clientSecretVaultUri: row.client_secret_vault_uri ? String(row.client_secret_vault_uri) : null,
     codeChallengeMethod: "S256",
     status: effectiveStatus,
     createdBy: String(row.created_by),
@@ -362,6 +364,7 @@ export async function ensureAccountsSchemaReady(db: PodStorage): Promise<void> {
          redirect_uri TEXT NOT NULL,
          scopes_json TEXT NOT NULL DEFAULT '[]',
          target_vault_uri TEXT NOT NULL,
+         client_secret_vault_uri TEXT,
          state_sha256 TEXT NOT NULL,
          code_challenge TEXT NOT NULL,
          code_challenge_method TEXT NOT NULL DEFAULT 'S256',
@@ -376,6 +379,10 @@ export async function ensureAccountsSchemaReady(db: PodStorage): Promise<void> {
          FOREIGN KEY (tenant_id, connection_id) REFERENCES acc_connections (tenant_id, connection_id)
        )`
     )
+    .run()
+    .catch(() => null);
+  await db
+    .prepare("ALTER TABLE acc_oauth_sessions ADD COLUMN client_secret_vault_uri TEXT")
     .run()
     .catch(() => null);
   await db
@@ -1681,17 +1688,46 @@ export class AccountsService {
       scopes?: string[];
       extraParams?: Record<string, string>;
       targetVaultUri?: string;
+      clientSecretVaultUri?: string | null;
       ttlSec?: number;
     },
     actorId: string,
     now = Date.now(),
-    opts: { allowLoopbackHttp?: boolean } = {}
+    opts: { allowLoopbackHttp?: boolean; allowedOAuthHosts?: readonly string[] } = {}
   ): Promise<OAuthStartResult> {
     if (!input || typeof input !== "object" || Array.isArray(input)) {
       throw new ValidationError("OAuth start payload must be an object");
     }
+    const allowedStartKeys = new Set([
+      "tenantId",
+      "connectionId",
+      "provider",
+      "authorizeEndpoint",
+      "tokenEndpoint",
+      "clientId",
+      "redirectUri",
+      "scopes",
+      "extraParams",
+      "targetVaultUri",
+      "clientSecretVaultUri",
+      "ttlSec",
+    ]);
+    for (const k of Object.keys(input)) {
+      if (!allowedStartKeys.has(k)) {
+        throw new ValidationError("Unsupported field in OAuth start payload");
+      }
+    }
+    // Check all values for embedded secret material; key-name check excludes explicitly schema-typed pointer/URL keys
+    const nonPointerPayload: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(input)) {
+      if (k === "tokenEndpoint" || k === "clientSecretVaultUri") {
+        if (typeof v === "string") assertStringNoSecret(v, k);
+      } else {
+        nonPointerPayload[k] = v;
+      }
+    }
     try {
-      assertNoEmbeddedSecretPayload(input, "oauthStart");
+      assertNoEmbeddedSecretPayload(nonPointerPayload, "oauthStart");
     } catch (err: any) {
       throw new ValidationError(err?.message || "OAuth start payload contains forbidden secret material");
     }
@@ -1712,10 +1748,31 @@ export class AccountsService {
       throw new NotFoundError("Connection not found in tenant");
     }
 
-    const provider = (
-      input.provider ? requireSafeId(input.provider, "provider") : String(connRow.account_provider || "")
-    ).toLowerCase();
+    const accountProvider = String(connRow.account_provider || "").toLowerCase();
+    if (input.provider !== undefined && input.provider !== null && input.provider !== "") {
+      const requestedProvider = requireSafeId(input.provider, "provider").toLowerCase();
+      if (requestedProvider !== accountProvider) {
+        throw new ValidationError("OAuth provider must match the connection's provider account");
+      }
+    }
+    const provider = accountProvider;
     const template = BUILTIN_OAUTH_PROVIDERS.find((p) => p.provider === provider);
+
+    // Enforce strict SSRF host allowlist for authorize & token endpoints:
+    // only built-in provider template hosts OR explicit operator-configured allowedOAuthHosts are permitted.
+    const allowedAuthHosts = new Set<string>();
+    const allowedTokenHosts = new Set<string>();
+    if (template) {
+      allowedAuthHosts.add(new URL(template.authorizeEndpoint).hostname);
+      allowedTokenHosts.add(new URL(template.tokenEndpoint).hostname);
+    }
+    for (const h of opts.allowedOAuthHosts || []) {
+      const cleanHost = String(h || "").trim().toLowerCase();
+      if (cleanHost) {
+        allowedAuthHosts.add(cleanHost);
+        allowedTokenHosts.add(cleanHost);
+      }
+    }
 
     const rawAuthorizeEndpoint =
       typeof input.authorizeEndpoint === "string" && input.authorizeEndpoint.trim()
@@ -1724,10 +1781,14 @@ export class AccountsService {
     if (!rawAuthorizeEndpoint) {
       throw new ValidationError("authorizeEndpoint is required when provider has no built-in OAuth template");
     }
+    if (allowedAuthHosts.size === 0) {
+      throw new ValidationError("OAuth authorizeEndpoint host is not allowlisted");
+    }
     let authorizeEndpoint: string;
     try {
       authorizeEndpoint = validateHttpsEndpointUrl(rawAuthorizeEndpoint, {
         allowLoopbackHttp: opts.allowLoopbackHttp,
+        allowedHosts: [...allowedAuthHosts],
         preserveExactPath: true,
       });
     } catch (err: any) {
@@ -1743,9 +1804,13 @@ export class AccountsService {
       if (typeof rawTokenEndpoint !== "string") {
         throw new ValidationError("tokenEndpoint must be a string or null");
       }
+      if (allowedTokenHosts.size === 0) {
+        throw new ValidationError("OAuth tokenEndpoint host is not allowlisted");
+      }
       try {
         tokenEndpoint = validateHttpsEndpointUrl(rawTokenEndpoint.trim(), {
           allowLoopbackHttp: opts.allowLoopbackHttp,
+          allowedHosts: [...allowedTokenHosts],
           preserveExactPath: true,
         });
       } catch (err: any) {
@@ -1804,9 +1869,43 @@ export class AccountsService {
       throw new NotFoundError("Target vault backend not found in tenant");
     }
 
+    // Bind optional clientSecretVaultUri strictly to this tenant's acc_vault_backends at session start
+    let clientSecretVaultUri: string | null = null;
+    if (input.clientSecretVaultUri !== undefined && input.clientSecretVaultUri !== null && input.clientSecretVaultUri !== "") {
+      if (typeof input.clientSecretVaultUri !== "string") {
+        throw new ValidationError("clientSecretVaultUri must be a vault:// URI string");
+      }
+      let parsedCs;
+      try {
+        parsedCs = parseVaultUri(input.clientSecretVaultUri);
+      } catch (err: any) {
+        throw new ValidationError(err?.message || "Invalid clientSecretVaultUri");
+      }
+      const csBackend = await this.db
+        .prepare("SELECT backend_id FROM acc_vault_backends WHERE tenant_id = ? AND backend_id = ?")
+        .bind(tenantId, parsedCs.backendId)
+        .first<any>();
+      if (!csBackend) {
+        throw new NotFoundError("Client secret vault backend not found in tenant");
+      }
+      clientSecretVaultUri = parsedCs.raw;
+    }
+
     const ttlSec = input.ttlSec ?? 600;
     if (!Number.isInteger(ttlSec) || ttlSec < 60 || ttlSec > 1800) {
       throw new ValidationError("ttlSec must be an integer between 60 and 1800");
+    }
+
+    // Cap concurrent active pending sessions per connection to prevent D1 flooding
+    const pendingCountRow = await this.db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM acc_oauth_sessions
+         WHERE tenant_id = ? AND connection_id = ? AND status = 'pending' AND expires_at >= ?`
+      )
+      .bind(tenantId, connectionId, now)
+      .first<any>();
+    if (Number(pendingCountRow?.c || 0) >= 10) {
+      throw new ConflictError("Too many active pending OAuth sessions for this connection");
     }
 
     const sessionId = `oauth_${generateRandomBase64Url(18)}`;
@@ -1834,10 +1933,10 @@ export class AccountsService {
       .prepare(
         `INSERT INTO acc_oauth_sessions (
            tenant_id, session_id, connection_id, provider, authorize_endpoint, token_endpoint,
-           client_id, redirect_uri, scopes_json, target_vault_uri, state_sha256,
-           code_challenge, code_challenge_method, status, created_by, expires_at,
+           client_id, redirect_uri, scopes_json, target_vault_uri, client_secret_vault_uri,
+           state_sha256, code_challenge, code_challenge_method, status, created_by, expires_at,
            completed_at, last_error_class, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'S256', 'pending', ?, ?, NULL, NULL, ?, ?)`
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'S256', 'pending', ?, ?, NULL, NULL, ?, ?)`
       )
       .bind(
         tenantId,
@@ -1850,6 +1949,7 @@ export class AccountsService {
         redirectUri,
         JSON.stringify(scopes),
         parsedTargetVault.raw,
+        clientSecretVaultUri,
         stateSha256,
         pkce.codeChallenge,
         actorId,
@@ -1949,7 +2049,6 @@ export class AccountsService {
       codeVerifier: string;
       mode?: "broker" | "attest";
       code?: string;
-      clientSecretVaultUri?: string;
     },
     actorId: string,
     opts: {
@@ -1962,8 +2061,8 @@ export class AccountsService {
     if (!input || typeof input !== "object" || Array.isArray(input)) {
       throw new ValidationError("OAuth complete payload must be an object");
     }
-    // Enforce strict zero-secret HTTP surface: never accept raw clientSecret / refreshToken / accessToken in payload
-    const allowedKeys = new Set(["tenantId", "sessionId", "state", "codeVerifier", "mode", "code", "clientSecretVaultUri"]);
+    // Enforce strict zero-secret HTTP surface: clientSecretVaultUri must be bound at start, never injected on complete
+    const allowedKeys = new Set(["tenantId", "sessionId", "state", "codeVerifier", "mode", "code"]);
     for (const key of Object.keys(input)) {
       if (!allowedKeys.has(key)) {
         throw new ValidationError("Unsupported field in OAuth completion payload");
@@ -1981,6 +2080,9 @@ export class AccountsService {
     const mode: "broker" | "attest" = input.mode ?? (input.code ? "broker" : "attest");
     if (mode !== "broker" && mode !== "attest") {
       throw new ValidationError("mode must be 'broker' or 'attest'");
+    }
+    if (mode === "attest" && input.code !== undefined) {
+      throw new ValidationError("Authorization code is not accepted in attest mode");
     }
 
     const sessionRow = await this.db
@@ -2020,6 +2122,14 @@ export class AccountsService {
       throw new NotFoundError("Connection referenced by OAuth session no longer exists");
     }
 
+    const targetBackendRow = await this.db
+      .prepare("SELECT backend_id FROM acc_vault_backends WHERE tenant_id = ? AND backend_id = ?")
+      .bind(tenantId, parsedTarget.backendId)
+      .first<any>();
+    if (!targetBackendRow) {
+      throw new NotFoundError("Target vault backend no longer exists in tenant");
+    }
+
     if (mode === "broker") {
       const code = typeof input.code === "string" ? input.code.trim() : "";
       if (!code) {
@@ -2029,22 +2139,25 @@ export class AccountsService {
       if (!tokenEndpoint) {
         throw new ValidationError("OAuth session has no tokenEndpoint configured for broker mode");
       }
-      const targetAdapter = opts.vaultRegistry?.get(parsedTarget.backendId);
+      // Strict tenant-scoped vault adapter lookup (prevents cross-tenant backendId collisions!)
+      const targetAdapter = opts.vaultRegistry?.getForTenant(tenantId, parsedTarget.backendId);
       if (!targetAdapter || typeof targetAdapter.putSecret !== "function") {
-        throw new ValidationError("Target vault backend does not have a writable VaultAdapter configured on this runtime");
+        throw new ValidationError("Target vault backend does not have a tenant-scoped writable VaultAdapter configured");
       }
-      let clientSecretUri: string | null = null;
-      if (input.clientSecretVaultUri !== undefined && input.clientSecretVaultUri !== null && input.clientSecretVaultUri !== "") {
-        let parsedClientSecret;
-        try {
-          parsedClientSecret = parseVaultUri(String(input.clientSecretVaultUri));
-        } catch (err: any) {
-          throw new ValidationError(err?.message || "Invalid clientSecretVaultUri");
+
+      const clientSecretUri = sessionRow.client_secret_vault_uri ? String(sessionRow.client_secret_vault_uri) : null;
+      if (clientSecretUri) {
+        const parsedCs = parseVaultUri(clientSecretUri);
+        const csBackendRow = await this.db
+          .prepare("SELECT backend_id FROM acc_vault_backends WHERE tenant_id = ? AND backend_id = ?")
+          .bind(tenantId, parsedCs.backendId)
+          .first<any>();
+        if (!csBackendRow) {
+          throw new NotFoundError("Client secret vault backend no longer exists in tenant");
         }
-        if (!opts.vaultRegistry?.get(parsedClientSecret.backendId)) {
-          throw new ValidationError("No VaultAdapter configured for clientSecretVaultUri backend");
+        if (!opts.vaultRegistry?.getForTenant(tenantId, parsedCs.backendId)) {
+          throw new ValidationError("No tenant-scoped VaultAdapter configured for clientSecretVaultUri backend");
         }
-        clientSecretUri = parsedClientSecret.raw;
       }
 
       // Atomically claim session before performing outbound provider exchange to prevent replay races
@@ -2060,13 +2173,11 @@ export class AccountsService {
         throw new ConflictError("OAuth session already consumed or expired");
       }
 
-      const secretsToRedact: string[] = [state, codeVerifier, code];
       try {
         let clientSecret: string | undefined;
         if (clientSecretUri && opts.vaultRegistry) {
-          const resolved = await opts.vaultRegistry.resolve(clientSecretUri);
+          const resolved = await opts.vaultRegistry.resolveForTenant(tenantId, clientSecretUri);
           clientSecret = resolved.value;
-          secretsToRedact.push(resolved.value);
         }
         const tokenResp = await exchangeOAuthAuthorizationCode({
           tokenEndpoint,
@@ -2078,8 +2189,6 @@ export class AccountsService {
           fetchImpl: opts.fetchImpl,
           allowLoopbackHttp: opts.allowLoopbackHttp,
         });
-        if (tokenResp.accessToken) secretsToRedact.push(tokenResp.accessToken);
-        if (tokenResp.refreshToken) secretsToRedact.push(tokenResp.refreshToken);
 
         const vaultPayload = JSON.stringify({
           provider: String(sessionRow.provider),
@@ -2092,7 +2201,7 @@ export class AccountsService {
           obtainedAt: new Date(now).toISOString(),
         });
         await targetAdapter.putSecret(parsedTarget.raw, vaultPayload);
-      } catch (err: any) {
+      } catch {
         await this.db
           .prepare(
             `UPDATE acc_oauth_sessions
@@ -2101,10 +2210,13 @@ export class AccountsService {
           )
           .bind(now, tenantId, sessionId)
           .run();
+        // Preserve already-healthy connections so a failed re-auth never breaks a working credential
         await this.db
           .prepare(
             `UPDATE acc_connections
-             SET status = 'needs_auth', last_error_class = 'oauth_exchange_failed', updated_at = ?
+             SET status = CASE WHEN status = 'healthy' THEN 'healthy' ELSE 'needs_auth' END,
+                 last_error_class = 'oauth_exchange_failed',
+                 updated_at = ?
              WHERE tenant_id = ? AND connection_id = ?`
           )
           .bind(now, tenantId, String(sessionRow.connection_id))
@@ -2118,7 +2230,8 @@ export class AccountsService {
           `OAuth2 exchange/vault write failed for connection '${sessionRow.connection_id}'`,
           now
         );
-        throw new ValidationError(redactSecrets(err?.message || "OAuth2 exchange failed", secretsToRedact));
+        // Fixed generic message prevents vault existence oracles and secret reflection
+        throw new ValidationError("OAuth2 token exchange or vault persistence failed");
       }
 
       await this.db
@@ -2145,14 +2258,22 @@ export class AccountsService {
     }
 
     const existingMeta = parseJsonObjectSafe(connRow.oauth_meta_json);
-    const updatedMeta = {
+    const updatedMeta: Record<string, unknown> = {
       ...existingMeta,
       provider: String(sessionRow.provider),
       authorizeEndpoint: String(sessionRow.authorize_endpoint),
       tokenEndpoint: sessionRow.token_endpoint ? String(sessionRow.token_endpoint) : null,
       lastOAuthSessionId: sessionId,
-      lastConnectedAt: now,
+      ...(mode === "broker" ? { lastConnectedAt: now } : { lastAttestedAt: now }),
     };
+
+    // Only broker mode (verified token exchange + vault write) updates last_verified_at; attest preserves prior verification timestamp
+    const nextVerifiedAt =
+      mode === "broker"
+        ? now
+        : connRow.last_verified_at !== null && connRow.last_verified_at !== undefined
+          ? Number(connRow.last_verified_at)
+          : null;
 
     await this.db
       .prepare(
@@ -2166,7 +2287,7 @@ export class AccountsService {
         parsedTarget.raw,
         String(sessionRow.scopes_json || "[]"),
         JSON.stringify(updatedMeta),
-        now,
+        nextVerifiedAt,
         now,
         tenantId,
         String(sessionRow.connection_id)

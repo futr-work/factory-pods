@@ -569,7 +569,7 @@ export default {
                 };
               });
               const allowedOverlaps = plan.overlaps.filter(
-                (ov) => authorizeScopedCaller(caller, { tenantId, resourceId: ov.assetId, action: "read" }, "measurement-pod") === null
+                (ov) => authorizeScopedCaller(caller, { tenantId, resourceId: ov.resourceId, action: "read" }, "measurement-pod") === null
               );
               return jsonResponse(
                 { items: enriched, accountsAvailable: true, accountsSource: plan.source, accountsOverlaps: allowedOverlaps },

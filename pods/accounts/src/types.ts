@@ -209,6 +209,7 @@ export interface OAuthSessionRecord {
   redirectUri: string;
   scopes: string[];
   targetVaultUri: string;
+  clientSecretVaultUri: string | null;
   codeChallengeMethod: "S256";
   status: OAuthSessionStatus;
   createdBy: string;

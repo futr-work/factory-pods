@@ -16,6 +16,7 @@ import {
   type FetchLike,
 } from "../src/collectors/gsc.js";
 import { parseCollectorCredentials, redactCollectorSecrets } from "../src/collectors/credentials.js";
+import { AccountsPodClient } from "../src/collectors/accounts-client.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const schemaSql = readFileSync(join(here, "..", "schema.sql"), "utf8");
@@ -2102,4 +2103,54 @@ test("M2 accounts-pod integration: sync-from-accounts (dry-run & apply via servi
     body: { tenantId: "tenant-a", dryRun: true },
   });
   assert.equal(uncfgRes.status, 400);
+
+  // 6. AccountsPodClient HTTP-mode security defenses: redirects blocked, oversized response rejected, tenant mismatch rejected, and resourceId overlap scoping
+  const redirClient = new AccountsPodClient({
+    baseUrl: "https://accounts-pod.example",
+    token: "acc_http_tok_secret",
+    fetchImpl: async () => new Response(null, { status: 302, headers: { Location: "https://evil.example" } }),
+  });
+  await assert.rejects(() => redirClient.fetchCollectorPlan("tenant-a"), /redirect blocked/i);
+
+  const oversizedClient = new AccountsPodClient({
+    baseUrl: "https://accounts-pod.example",
+    token: "acc_http_tok_secret",
+    fetchImpl: async () => new Response("a".repeat(4 * 1024 * 1024 + 64), { status: 200 }),
+  });
+  await assert.rejects(() => oversizedClient.fetchCollectorPlan("tenant-a"), /exceeded/i);
+
+  const mismatchClient = new AccountsPodClient({
+    baseUrl: "https://accounts-pod.example",
+    token: "acc_http_tok_secret",
+    fetchImpl: async () => new Response(JSON.stringify({ tenantId: "tenant-other", assets: [] }), { status: 200 }),
+  });
+  await assert.rejects(() => mismatchClient.fetchCollectorPlan("tenant-a"), /tenantId mismatch/i);
+
+  // Verify overlaps are authorized by resolved measurementResourceId, not raw assetId
+  (h.env as any).ACCOUNTS_POD = {
+    async fetch() {
+      return new Response(
+        JSON.stringify({
+          tenantId: "tenant-a",
+          assets: [
+            {
+              asset: { assetId: "asset:aliased-alpha", assetKind: "site", canonicalName: "alpha.example", metadata: { measurementResourceId: "site:alpha.example" } },
+              bindingsByProvider: { bing_webmaster: { count: 2, hasOverlap: true, canonical: { accountId: "acct:1", externalResourceId: "https://alpha.example/" } } },
+            },
+            {
+              asset: { assetId: "asset:aliased-beta", assetKind: "site", canonicalName: "beta.example", metadata: { measurementResourceId: "site:beta.example" } },
+              bindingsByProvider: { bing_webmaster: { count: 2, hasOverlap: true, canonical: { accountId: "acct:2", externalResourceId: "https://beta.example/" } } },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    },
+  };
+  const scopedStatus = await h.apiReq("/api/measurement/collectors/status?tenantId=tenant-a&includeAccounts=1", {
+    token: h.alphaToken,
+  });
+  assert.equal(scopedStatus.status, 200);
+  assert.equal(scopedStatus.json.accountsOverlaps.length, 1);
+  assert.equal(scopedStatus.json.accountsOverlaps[0].resourceId, "site:alpha.example");
 });

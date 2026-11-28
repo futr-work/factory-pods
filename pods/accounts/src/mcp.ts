@@ -227,13 +227,23 @@ export function createAccountsMcpHandler(env: Record<string, any>, config: PodCo
           redirectUri: { type: "string" },
           scopes: { type: "array", items: { type: "string" } },
           targetVaultUri: { type: "string" },
+          clientSecretVaultUri: { type: "string" },
           ttlSec: { type: "number" },
         },
         required: ["tenantId", "connectionId", "clientId", "redirectUri"],
       },
       handler: async (args, ctx) => {
         const caller = await requireGrant(ctx.request, ctx.env ?? env, args.tenantId, "write");
-        return new AccountsService(getDb(ctx.env)).startOAuthSession(args, caller.callerId, ctx.now);
+        const rawHosts = String((ctx.env ?? env)?.OAUTH_ALLOWED_HOSTS || "");
+        const allowedOAuthHosts = rawHosts
+          ? rawHosts
+              .split(",")
+              .map((h) => h.trim().toLowerCase())
+              .filter(Boolean)
+          : [];
+        return new AccountsService(getDb(ctx.env)).startOAuthSession(args, caller.callerId, ctx.now, {
+          allowedOAuthHosts,
+        });
       },
     },
     {

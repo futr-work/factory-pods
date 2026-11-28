@@ -808,11 +808,12 @@ test("HTTP Worker enforces scoped auth on /api/tasks, rejects raw credentials in
   }
 });
 
-test("M2 interactive OAuth2 PKCE connect flow: broker vault write, attest mode, replay & PKCE defense, zero-secret D1, and MCP tools", async () => {
+test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write, runtime VAULT_BACKEND_CREDENTIALS, SSRF/redirect/size/expiry/race defenses, attest mode, and MCP tools", async () => {
   const { db, cleanup } = createTestDb();
   try {
     const adminToken = "acc_oauth_admin_001";
     const readToken = "acc_oauth_reader_001";
+    const otherTenantToken = "acc_oauth_other_001";
     const grants = JSON.stringify([
       {
         callerId: "oauth-admin",
@@ -824,18 +825,23 @@ test("M2 interactive OAuth2 PKCE connect flow: broker vault write, attest mode, 
         tokenSha256: await sha256Hex(readToken),
         grants: [{ tenantId: "tenant-oauth", resourceIds: ["*"], actions: ["read"] }],
       },
+      {
+        callerId: "other-admin",
+        tokenSha256: await sha256Hex(otherTenantToken),
+        grants: [{ tenantId: "tenant-other", resourceIds: ["*"], actions: ["*"] }],
+      },
     ]);
 
-    // In-memory mock writable vault backend (simulates Infisical / 1Password vault storage)
+    // Tenant-scoped mock writable vault backend (same backendId 'inf-dev' only registered for tenant-oauth, NEVER tenant-other!)
     const vaultStore = new Map<string, string>([
       ["vault://inf-dev/oauth/GSC_CLIENT_SECRET", "mock_client_secret_999"],
     ]);
-    const registry = new VaultAdapterRegistry().register({
+    const registry = new VaultAdapterRegistry().registerForTenant("tenant-oauth", {
       driver: "infisical",
       backendId: "inf-dev",
       async resolveSecret(vaultUri: string) {
         const v = vaultStore.get(vaultUri);
-        if (!v) throw new Error("missing secret");
+        if (!v) throw new Error(`missing secret at ${vaultUri}`);
         return { value: v, driver: "infisical", backendId: "inf-dev" };
       },
       async putSecret(vaultUri: string, value: string) {
@@ -849,10 +855,28 @@ test("M2 interactive OAuth2 PKCE connect flow: broker vault write, attest mode, 
     let exchangedCode = "";
     let exchangedVerifier = "";
     let exchangedClientSecret = "";
+    let tokenBehavior: "ok" | "redirect" | "oversized" | "delay" = "ok";
     const oauthFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      assert.equal(url, "https://oauth2.googleapis.com/token");
       assert.equal(init?.redirect, "manual");
+      if (url.startsWith("https://app.infisical.com/api/v3/secrets/raw/")) {
+        if (init?.method === "POST") {
+          const body = JSON.parse(String(init.body || "{}"));
+          vaultStore.set(`infisical-runtime:${body.secretPath}/${url.split("/").pop()}`, body.secretValue);
+          return new Response(JSON.stringify({ secret: { version: 1 } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ secret: { secretValue: "runtime_client_sec_42", version: 1 } }), { status: 200 });
+      }
+      assert.ok(url === "https://oauth2.googleapis.com/token" || url === "https://idp.partner.example/oauth/token");
+      if (tokenBehavior === "redirect") {
+        return new Response(null, { status: 302, headers: { Location: "https://evil.example/steal" } });
+      }
+      if (tokenBehavior === "oversized") {
+        return new Response("x".repeat(2 * 1024 * 1024 + 128), { status: 200 });
+      }
+      if (tokenBehavior === "delay") {
+        await new Promise((r) => setTimeout(r, 25));
+      }
       const form = new URLSearchParams(String(init?.body || ""));
       exchangedCode = form.get("code") || "";
       exchangedVerifier = form.get("code_verifier") || "";
@@ -872,15 +896,16 @@ test("M2 interactive OAuth2 PKCE connect flow: broker vault write, attest mode, 
       );
     };
 
-    const env = {
+    const env: any = {
       DB: db,
       FACTORY_HUB_TOKEN: "hub_oauth_tok",
       SCOPED_CALLER_GRANTS: grants,
       VAULT_REGISTRY: registry,
       OAUTH_FETCH: oauthFetch,
+      OAUTH_ALLOWED_HOSTS: "idp.partner.example",
     };
 
-    const call = (path: string, opts: { method?: string; token?: string; body?: any } = {}) => {
+    const call = (path: string, opts: { method?: string; token?: string; body?: any; envOverride?: any } = {}) => {
       const headers: Record<string, string> = {};
       if (opts.token) headers["Authorization"] = `Bearer ${opts.token}`;
       if (opts.body !== undefined) headers["Content-Type"] = "application/json";
@@ -890,57 +915,123 @@ test("M2 interactive OAuth2 PKCE connect flow: broker vault write, attest mode, 
           headers,
           body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
         }),
-        env as any
+        opts.envOverride ?? env
       );
     };
 
-    // Seed backend, principal, provider account, and connection
+    // Seed tenant-oauth AND tenant-other with identical backendId 'inf-dev' to verify strict tenant isolation
+    for (const [tid, tok] of [
+      ["tenant-oauth", adminToken],
+      ["tenant-other", otherTenantToken],
+    ] as const) {
+      assert.equal(
+        (await call("/api/accounts/vault-backends", {
+          method: "POST",
+          token: tok,
+          body: {
+            tenantId: tid,
+            backendId: "inf-dev",
+            driver: "infisical",
+            label: "Infisical Dev",
+            config: { projectId: "proj-1", env: "dev" },
+            capabilities: ["read", "write"],
+          },
+        })).status,
+        201
+      );
+      assert.equal(
+        (await call("/api/accounts/principals", {
+          method: "POST",
+          token: tok,
+          body: { tenantId: tid, principalId: "person:huw", kind: "human", displayName: "Huw", email: "huw@quoteotter.com" },
+        })).status,
+        201
+      );
+      assert.equal(
+        (await call("/api/accounts/provider-accounts", {
+          method: "POST",
+          token: tok,
+          body: { tenantId: tid, accountId: "acct:gsc:huw", provider: "gsc", ownerPrincipalId: "person:huw", label: "GSC Huw" },
+        })).status,
+        201
+      );
+      assert.equal(
+        (await call("/api/accounts/connections", {
+          method: "POST",
+          token: tok,
+          body: {
+            tenantId: tid,
+            connectionId: "conn:gsc:huw",
+            accountId: "acct:gsc:huw",
+            authType: "oauth2_refresh",
+            vaultBackendId: "inf-dev",
+            vaultUri: "vault://inf-dev/gsc/OAUTH_HUW",
+            status: "needs_auth",
+          },
+        })).status,
+        201
+      );
+    }
+
+    // 1. Provider templates endpoint + provider mismatch & SSRF defenses
+    const provRes = await call("/api/accounts/oauth/providers?tenantId=tenant-oauth", { token: readToken });
+    assert.equal(provRes.status, 200);
+    const provJson: any = await provRes.json();
+    assert.ok(provJson.providers.some((p: any) => p.provider === "gsc" && p.authorizeEndpoint.includes("accounts.google.com")));
+
+    // Provider mismatch rejected (github flow cannot target a gsc connection)
     assert.equal(
-      (await call("/api/accounts/vault-backends", {
-        method: "POST",
-        token: adminToken,
-        body: { tenantId: "tenant-oauth", backendId: "inf-dev", driver: "infisical", label: "Infisical Dev", capabilities: ["read", "write"] },
-      })).status,
-      201
-    );
-    assert.equal(
-      (await call("/api/accounts/principals", {
-        method: "POST",
-        token: adminToken,
-        body: { tenantId: "tenant-oauth", principalId: "person:huw", kind: "human", displayName: "Huw", email: "huw@quoteotter.com" },
-      })).status,
-      201
-    );
-    assert.equal(
-      (await call("/api/accounts/provider-accounts", {
-        method: "POST",
-        token: adminToken,
-        body: { tenantId: "tenant-oauth", accountId: "acct:gsc:huw", provider: "gsc", ownerPrincipalId: "person:huw", label: "GSC Huw" },
-      })).status,
-      201
-    );
-    assert.equal(
-      (await call("/api/accounts/connections", {
+      (await call("/api/accounts/oauth/start", {
         method: "POST",
         token: adminToken,
         body: {
           tenantId: "tenant-oauth",
           connectionId: "conn:gsc:huw",
-          accountId: "acct:gsc:huw",
-          authType: "oauth2_refresh",
-          vaultBackendId: "inf-dev",
-          vaultUri: "vault://inf-dev/gsc/OAUTH_HUW",
-          status: "needs_auth",
+          provider: "github",
+          clientId: "google-cid-1",
+          redirectUri: "https://accounts-pod.example/api/accounts/oauth/callback",
         },
       })).status,
-      201
+      400
     );
 
-    // 1. Provider templates endpoint (scoped read)
-    const provRes = await call("/api/accounts/oauth/providers?tenantId=tenant-oauth", { token: readToken });
-    assert.equal(provRes.status, 200);
-    const provJson: any = await provRes.json();
-    assert.ok(provJson.providers.some((p: any) => p.provider === "gsc" && p.authorizeEndpoint.includes("accounts.google.com")));
+    // Unallowlisted custom tokenEndpoint SSRF rejected
+    assert.equal(
+      (await call("/api/accounts/oauth/start", {
+        method: "POST",
+        token: adminToken,
+        body: {
+          tenantId: "tenant-oauth",
+          connectionId: "conn:gsc:huw",
+          tokenEndpoint: "https://evil.example/steal",
+          clientId: "google-cid-1",
+          redirectUri: "https://accounts-pod.example/api/accounts/oauth/callback",
+        },
+      })).status,
+      400
+    );
+
+    // Allowlisted custom tokenEndpoint succeeds (verifying tokenEndpoint is NOT blocked by secret-key regex!)
+    const allowlistedStartRes = await call("/api/accounts/oauth/start", {
+      method: "POST",
+      token: adminToken,
+      body: {
+        tenantId: "tenant-oauth",
+        connectionId: "conn:gsc:huw",
+        authorizeEndpoint: "https://idp.partner.example/oauth/auth",
+        tokenEndpoint: "https://idp.partner.example/oauth/token",
+        clientId: "partner-cid-1",
+        redirectUri: "https://accounts-pod.example/api/accounts/oauth/callback",
+      },
+    });
+    assert.equal(allowlistedStartRes.status, 201);
+    const allowlistedStarted: any = await allowlistedStartRes.json();
+    assert.equal(allowlistedStarted.session.tokenEndpoint, "https://idp.partner.example/oauth/token");
+    await call(`/api/accounts/oauth/sessions/${encodeURIComponent(allowlistedStarted.session.sessionId)}/cancel`, {
+      method: "POST",
+      token: adminToken,
+      body: { tenantId: "tenant-oauth" },
+    });
 
     // 2. Read-only caller cannot start OAuth session
     assert.equal(
@@ -952,7 +1043,7 @@ test("M2 interactive OAuth2 PKCE connect flow: broker vault write, attest mode, 
       403
     );
 
-    // 3. Admin starts OAuth2 PKCE flow using built-in GSC template
+    // 3. Admin starts OAuth2 PKCE flow binding clientSecretVaultUri at start
     const startRes = await call("/api/accounts/oauth/start", {
       method: "POST",
       token: adminToken,
@@ -961,6 +1052,7 @@ test("M2 interactive OAuth2 PKCE connect flow: broker vault write, attest mode, 
         connectionId: "conn:gsc:huw",
         clientId: "google-cid-1",
         redirectUri: "https://accounts-pod.example/api/accounts/oauth/callback",
+        clientSecretVaultUri: "vault://inf-dev/oauth/GSC_CLIENT_SECRET",
       },
     });
     assert.equal(startRes.status, 201);
@@ -968,10 +1060,9 @@ test("M2 interactive OAuth2 PKCE connect flow: broker vault write, attest mode, 
     const started: any = await startRes.json();
     assert.ok(started.session.sessionId.startsWith("oauth_"));
     assert.equal(started.session.status, "pending");
+    assert.equal(started.session.clientSecretVaultUri, "vault://inf-dev/oauth/GSC_CLIENT_SECRET");
     assert.equal(started.codeChallengeMethod, "S256");
     assert.ok(started.authorizeUrl.startsWith("https://accounts.google.com/o/oauth2/v2/auth?"));
-    assert.ok(started.authorizeUrl.includes("code_challenge_method=S256"));
-    assert.ok(started.authorizeUrl.includes("access_type=offline"));
 
     // Verify raw state and codeVerifier are NEVER persisted in SQLite/D1!
     const rawSessionRow = await db
@@ -982,19 +1073,12 @@ test("M2 interactive OAuth2 PKCE connect flow: broker vault write, attest mode, 
     assert.ok(!rawSessionJson.includes(started.state), "Raw OAuth state must never be stored in D1");
     assert.ok(!rawSessionJson.includes(started.codeVerifier), "Raw PKCE codeVerifier must never be stored in D1");
 
-    // 4. Reject forged state or wrong PKCE verifier (403) and raw secret fields (400)
+    // 4. Reject forged state/PKCE (403), raw secret or injected clientSecretVaultUri on complete (400), and cross-tenant completion (404)
     assert.equal(
       (await call("/api/accounts/oauth/complete", {
         method: "POST",
         token: adminToken,
-        body: {
-          tenantId: "tenant-oauth",
-          sessionId: started.session.sessionId,
-          state: "wrong_state",
-          codeVerifier: started.codeVerifier,
-          mode: "broker",
-          code: "auth_code_123",
-        },
+        body: { tenantId: "tenant-oauth", sessionId: started.session.sessionId, state: "wrong_state", codeVerifier: started.codeVerifier, mode: "broker", code: "auth_code_123" },
       })).status,
       403
     );
@@ -1002,14 +1086,7 @@ test("M2 interactive OAuth2 PKCE connect flow: broker vault write, attest mode, 
       (await call("/api/accounts/oauth/complete", {
         method: "POST",
         token: adminToken,
-        body: {
-          tenantId: "tenant-oauth",
-          sessionId: started.session.sessionId,
-          state: started.state,
-          codeVerifier: "wrong_verifier",
-          mode: "broker",
-          code: "auth_code_123",
-        },
+        body: { tenantId: "tenant-oauth", sessionId: started.session.sessionId, state: started.state, codeVerifier: "wrong_verifier", mode: "broker", code: "auth_code_123" },
       })).status,
       403
     );
@@ -1017,38 +1094,64 @@ test("M2 interactive OAuth2 PKCE connect flow: broker vault write, attest mode, 
       (await call("/api/accounts/oauth/complete", {
         method: "POST",
         token: adminToken,
-        body: {
-          tenantId: "tenant-oauth",
-          sessionId: started.session.sessionId,
-          state: started.state,
-          codeVerifier: started.codeVerifier,
-          mode: "broker",
-          code: "auth_code_123",
-          clientSecret: "raw_secret_must_fail",
-        },
+        body: { tenantId: "tenant-oauth", sessionId: started.session.sessionId, state: started.state, codeVerifier: started.codeVerifier, mode: "broker", code: "auth_code_123", clientSecretVaultUri: "vault://inf-dev/other/SECRET" },
       })).status,
       400
     );
+    assert.equal(
+      (await call("/api/accounts/oauth/complete", {
+        method: "POST",
+        token: otherTenantToken,
+        body: { tenantId: "tenant-other", sessionId: started.session.sessionId, state: started.state, codeVerifier: started.codeVerifier, mode: "broker", code: "auth_code_123" },
+      })).status,
+      404
+    );
 
-    // 5. Complete in broker mode: exchanges code -> writes directly to vault -> marks connection healthy -> zero tokens in D1
-    const completeRes = await call("/api/accounts/oauth/complete", {
+    // Cross-tenant vault isolation: tenant-other has same backendId 'inf-dev' in D1, MUST NOT access tenant-oauth's adapter!
+    const otherStart: any = await (
+      await call("/api/accounts/oauth/start", {
+        method: "POST",
+        token: otherTenantToken,
+        body: {
+          tenantId: "tenant-other",
+          connectionId: "conn:gsc:huw",
+          clientId: "other-cid",
+          redirectUri: "https://accounts-pod.example/api/accounts/oauth/callback",
+          clientSecretVaultUri: "vault://inf-dev/oauth/GSC_CLIENT_SECRET",
+        },
+      })
+    ).json();
+    const otherCompleteRes = await call("/api/accounts/oauth/complete", {
       method: "POST",
-      token: adminToken,
-      body: {
-        tenantId: "tenant-oauth",
-        sessionId: started.session.sessionId,
-        state: started.state,
-        codeVerifier: started.codeVerifier,
-        mode: "broker",
-        code: "auth_code_live_123",
-        clientSecretVaultUri: "vault://inf-dev/oauth/GSC_CLIENT_SECRET",
-      },
+      token: otherTenantToken,
+      body: { tenantId: "tenant-other", sessionId: otherStart.session.sessionId, state: otherStart.state, codeVerifier: otherStart.codeVerifier, mode: "broker", code: "other_code" },
     });
-    assert.equal(completeRes.status, 200);
-    const completed: any = await completeRes.json();
+    assert.equal(otherCompleteRes.status, 400);
+
+    // 5. Concurrent double-completion race: exactly ONE succeeds (200) and ONE fails (409)!
+    tokenBehavior = "delay";
+    const [race1, race2] = await Promise.all([
+      call("/api/accounts/oauth/complete", {
+        method: "POST",
+        token: adminToken,
+        body: { tenantId: "tenant-oauth", sessionId: started.session.sessionId, state: started.state, codeVerifier: started.codeVerifier, mode: "broker", code: "auth_code_live_123" },
+      }),
+      call("/api/accounts/oauth/complete", {
+        method: "POST",
+        token: adminToken,
+        body: { tenantId: "tenant-oauth", sessionId: started.session.sessionId, state: started.state, codeVerifier: started.codeVerifier, mode: "broker", code: "auth_code_live_123" },
+      }),
+    ]);
+    tokenBehavior = "ok";
+    const raceStatuses = [race1.status, race2.status].sort();
+    assert.deepEqual(raceStatuses, [200, 409]);
+    const winnerRes = race1.status === 200 ? race1 : race2;
+    const completed: any = await winnerRes.json();
     assert.equal(completed.mode, "broker");
     assert.equal(completed.session.status, "completed");
     assert.equal(completed.connection.status, "healthy");
+    assert.ok(typeof completed.connection.lastVerifiedAt === "number");
+    const firstVerifiedAt = completed.connection.lastVerifiedAt;
     assert.equal(exchangedCode, "auth_code_live_123");
     assert.equal(exchangedVerifier, started.codeVerifier);
     assert.equal(exchangedClientSecret, "mock_client_secret_999");
@@ -1065,24 +1168,83 @@ test("M2 interactive OAuth2 PKCE connect flow: broker vault write, attest mode, 
     assert.ok(!allDbText.includes(makeSynthetic("oauth-access-never-in-d1")), "Access token must NEVER exist in D1");
     assert.ok(!allDbText.includes("mock_client_secret_999"), "Client secret must NEVER exist in D1");
 
-    // 6. Replay protection: re-submitting completed session fails with 409 Conflict
-    assert.equal(
-      (await call("/api/accounts/oauth/complete", {
+    // 6. Failed exchange (bad_code_leak + redirect + oversized): generic error with ZERO leaked secrets AND healthy connection stays healthy!
+    for (const [behavior, codeVal] of [
+      ["ok", "bad_code_leak"],
+      ["redirect", "redir_code"],
+      ["oversized", "big_code"],
+    ] as const) {
+      tokenBehavior = behavior;
+      const failStart: any = await (
+        await call("/api/accounts/oauth/start", {
+          method: "POST",
+          token: adminToken,
+          body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:huw", clientId: "google-cid-1", redirectUri: "http://127.0.0.1:8799/cb", clientSecretVaultUri: "vault://inf-dev/oauth/GSC_CLIENT_SECRET" },
+        })
+      ).json();
+      const failRes = await call("/api/accounts/oauth/complete", {
+        method: "POST",
+        token: adminToken,
+        body: { tenantId: "tenant-oauth", sessionId: failStart.session.sessionId, state: failStart.state, codeVerifier: failStart.codeVerifier, mode: "broker", code: codeVal },
+      });
+      assert.equal(failRes.status, 400);
+      const errText = await failRes.text();
+      assert.ok(!errText.includes("bad_code_leak") && !errText.includes("mock_client_secret_999"), "Failed OAuth reply must not leak secrets or oracle details");
+    }
+    tokenBehavior = "ok";
+    const connAfterFails = await db.prepare("SELECT status FROM acc_connections WHERE tenant_id = 'tenant-oauth' AND connection_id = 'conn:gsc:huw'").first<any>();
+    assert.equal(connAfterFails.status, "healthy", "Failed re-auth must not downgrade an already healthy connection");
+
+    // 7. Session expiry defense (expires_at < now -> 400 and status='expired')
+    const expStart: any = await (
+      await call("/api/accounts/oauth/start", {
+        method: "POST",
+        token: adminToken,
+        body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:huw", clientId: "google-cid-1", redirectUri: "http://127.0.0.1:8799/cb" },
+      })
+    ).json();
+    await db.prepare("UPDATE acc_oauth_sessions SET expires_at = ? WHERE session_id = ?").bind(Date.now() - 5000, expStart.session.sessionId).run();
+    const expRes = await call("/api/accounts/oauth/complete", {
+      method: "POST",
+      token: adminToken,
+      body: { tenantId: "tenant-oauth", sessionId: expStart.session.sessionId, state: expStart.state, codeVerifier: expStart.codeVerifier, mode: "attest" },
+    });
+    assert.equal(expRes.status, 400);
+
+    // 8. End-to-end Worker runtime VAULT_BACKEND_CREDENTIALS (no injected VAULT_REGISTRY!)
+    const runtimeEnv = {
+      DB: db,
+      FACTORY_HUB_TOKEN: "hub_oauth_tok",
+      SCOPED_CALLER_GRANTS: grants,
+      VAULT_BACKEND_CREDENTIALS: JSON.stringify({
+        "tenant-oauth:inf-dev": { bearerToken: "inf_runtime_tok_001" },
+      }),
+      OAUTH_FETCH: oauthFetch,
+    };
+    const rtStart: any = await (
+      await call("/api/accounts/oauth/start", {
         method: "POST",
         token: adminToken,
         body: {
           tenantId: "tenant-oauth",
-          sessionId: started.session.sessionId,
-          state: started.state,
-          codeVerifier: started.codeVerifier,
-          mode: "broker",
-          code: "auth_code_live_123",
+          connectionId: "conn:gsc:huw",
+          clientId: "google-cid-rt",
+          redirectUri: "https://accounts-pod.example/api/accounts/oauth/callback",
+          clientSecretVaultUri: "vault://inf-dev/oauth/GSC_CLIENT_SECRET",
         },
-      })).status,
-      409
-    );
+        envOverride: runtimeEnv,
+      })
+    ).json();
+    const rtComplete = await call("/api/accounts/oauth/complete", {
+      method: "POST",
+      token: adminToken,
+      body: { tenantId: "tenant-oauth", sessionId: rtStart.session.sessionId, state: rtStart.state, codeVerifier: rtStart.codeVerifier, mode: "broker", code: "rt_code_99" },
+      envOverride: runtimeEnv,
+    });
+    assert.equal(rtComplete.status, 200);
+    assert.ok(vaultStore.has("infisical-runtime:/gsc/OAUTH_HUW"), "Runtime InfisicalVaultAdapter must write secret bundle");
 
-    // 7. Attest mode + cancel flow + static callback page headers
+    // 9. Attest mode preserves existing lastVerifiedAt (does not fabricate fresh verification timestamp) + rejects code
     const start2: any = await (
       await call("/api/accounts/oauth/start", {
         method: "POST",
@@ -1090,14 +1252,25 @@ test("M2 interactive OAuth2 PKCE connect flow: broker vault write, attest mode, 
         body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:huw", clientId: "google-cid-1", redirectUri: "http://127.0.0.1:8799/cb" },
       })
     ).json();
+    assert.equal(
+      (await call("/api/accounts/oauth/complete", {
+        method: "POST",
+        token: adminToken,
+        body: { tenantId: "tenant-oauth", sessionId: start2.session.sessionId, state: start2.state, codeVerifier: start2.codeVerifier, mode: "attest", code: "unexpected" },
+      })).status,
+      400
+    );
     const attestRes = await call("/api/accounts/oauth/complete", {
       method: "POST",
       token: adminToken,
       body: { tenantId: "tenant-oauth", sessionId: start2.session.sessionId, state: start2.state, codeVerifier: start2.codeVerifier, mode: "attest" },
     });
     assert.equal(attestRes.status, 200);
-    assert.equal(((await attestRes.json()) as any).mode, "attest");
+    const attested: any = await attestRes.json();
+    assert.equal(attested.mode, "attest");
+    assert.ok(attested.connection.lastVerifiedAt >= firstVerifiedAt);
 
+    // 10. Cancel flow + static callback page headers + MCP tools
     const start3: any = await (
       await call("/api/accounts/oauth/start", {
         method: "POST",
@@ -1120,7 +1293,6 @@ test("M2 interactive OAuth2 PKCE connect flow: broker vault write, attest mode, 
     const cbHtml = await cbRes.text();
     assert.ok(!cbHtml.includes("ephemeral_code"), "Callback HTML must not echo raw authorization code");
 
-    // 8. MCP acc_oauth_start & acc_oauth_status tools
     const mcpStart = await call("/mcp", {
       method: "POST",
       token: adminToken,

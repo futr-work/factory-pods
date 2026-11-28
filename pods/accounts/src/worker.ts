@@ -19,7 +19,17 @@ import {
   ValidationError,
 } from "./service.js";
 import { renderPodUiHtml } from "./ui.js";
-import { assertNoEmbeddedSecretPayload, redactSecrets, type FetchLike, type VaultAdapterRegistry } from "./vault/adapters.js";
+import {
+  assertNoEmbeddedSecretPayload,
+  BitwardenVaultAdapter,
+  CloudflareSecretVaultAdapter,
+  InfisicalVaultAdapter,
+  LastPassVaultAdapter,
+  OnePasswordConnectVaultAdapter,
+  redactSecrets,
+  VaultAdapterRegistry,
+  type FetchLike,
+} from "./vault/adapters.js";
 import type { AssetKind, TaskRecord } from "./types.js";
 
 export interface Env {
@@ -27,8 +37,10 @@ export interface Env {
   FACTORY_HUB?: { fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> };
   CODE_LOADER?: any;
   VAULT_REGISTRY?: VaultAdapterRegistry;
+  VAULT_BACKEND_CREDENTIALS?: string;
   OAUTH_FETCH?: FetchLike;
   OAUTH_ALLOW_LOOPBACK_HTTP?: string;
+  OAUTH_ALLOWED_HOSTS?: string;
   POD_ID?: string;
   POD_NAME?: string;
   POD_ROLE?: string;
@@ -36,6 +48,108 @@ export interface Env {
   FACTORY_HUB_URL?: string;
   FACTORY_HUB_TOKEN?: string;
   SCOPED_CALLER_GRANTS?: string;
+}
+
+function parseAllowedOAuthHosts(raw: string | undefined): string[] {
+  if (!raw || !raw.trim()) return [];
+  return raw
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+/**
+ * Instantiate tenant-scoped runtime VaultAdapters from Worker secret `VAULT_BACKEND_CREDENTIALS`
+ * paired with non-secret D1 `acc_vault_backends` metadata. Keys in `VAULT_BACKEND_CREDENTIALS`
+ * MUST be tenant-prefixed (`"<tenantId>:<backendId>"`) so tenants can never share adapters.
+ */
+async function buildRuntimeVaultRegistry(
+  env: Env,
+  service: AccountsService,
+  tenantId: string
+): Promise<VaultAdapterRegistry | undefined> {
+  if (env.VAULT_REGISTRY) return env.VAULT_REGISTRY;
+  if (!env.VAULT_BACKEND_CREDENTIALS || !env.VAULT_BACKEND_CREDENTIALS.trim()) return undefined;
+  let creds: Record<string, any>;
+  try {
+    const parsed = JSON.parse(env.VAULT_BACKEND_CREDENTIALS);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    creds = parsed;
+  } catch {
+    return undefined;
+  }
+
+  const registry = new VaultAdapterRegistry();
+  const backends = await service.listVaultBackends(tenantId);
+  const allowLoopbackHttp = env.OAUTH_ALLOW_LOOPBACK_HTTP === "1";
+
+  for (const vb of backends) {
+    if (vb.status === "disabled") continue;
+    const key = `${tenantId}:${vb.backendId}`;
+    const entry = Object.prototype.hasOwnProperty.call(creds, key) ? creds[key] : undefined;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    try {
+      if (vb.driver === "infisical" && typeof entry.bearerToken === "string") {
+        registry.registerForTenant(
+          tenantId,
+          new InfisicalVaultAdapter({
+            backendId: vb.backendId,
+            baseUrl: typeof vb.config.baseUrl === "string" ? vb.config.baseUrl : undefined,
+            projectId: String(vb.config.projectId || entry.projectId || ""),
+            environment: String(vb.config.env || entry.environment || ""),
+            bearerToken: entry.bearerToken,
+            fetchImpl: env.OAUTH_FETCH,
+            allowLoopbackHttp,
+          })
+        );
+      } else if (vb.driver === "onepassword_connect" && typeof entry.connectToken === "string") {
+        registry.registerForTenant(
+          tenantId,
+          new OnePasswordConnectVaultAdapter({
+            backendId: vb.backendId,
+            connectUrl: String(vb.config.connectUrl || entry.connectUrl || ""),
+            connectToken: entry.connectToken,
+            fetchImpl: env.OAUTH_FETCH,
+            allowLoopbackHttp,
+          })
+        );
+      } else if (vb.driver === "lastpass" && typeof entry.authToken === "string") {
+        registry.registerForTenant(
+          tenantId,
+          new LastPassVaultAdapter({
+            backendId: vb.backendId,
+            bridgeUrl: String(vb.config.bridgeUrl || entry.bridgeUrl || ""),
+            authToken: entry.authToken,
+            fetchImpl: env.OAUTH_FETCH,
+            allowLoopbackHttp,
+          })
+        );
+      } else if (vb.driver === "bitwarden" && typeof entry.accessToken === "string") {
+        registry.registerForTenant(
+          tenantId,
+          new BitwardenVaultAdapter({
+            backendId: vb.backendId,
+            bridgeUrl: String(vb.config.bridgeUrl || entry.bridgeUrl || ""),
+            accessToken: entry.accessToken,
+            fetchImpl: env.OAUTH_FETCH,
+            allowLoopbackHttp,
+          })
+        );
+      } else if (vb.driver === "cf_secret" && typeof entry.rawJson === "string") {
+        registry.registerForTenant(
+          tenantId,
+          new CloudflareSecretVaultAdapter({
+            backendId: vb.backendId,
+            rawJson: entry.rawJson,
+          })
+        );
+      }
+    } catch {
+      // Fail closed per adapter: skip malformed backend credentials without crashing unrelated adapters
+    }
+  }
+
+  return registry;
 }
 
 const CORS_HEADERS = {
@@ -440,7 +554,11 @@ export default {
           const auth = await resolveAndAuthorize(request, env, { tenantId, action: "write" });
           if (auth.denied) return auth.denied;
           const allowLoopbackHttp = env.OAUTH_ALLOW_LOOPBACK_HTTP === "1";
-          const result = await service.startOAuthSession(body as any, auth.caller.callerId, now, { allowLoopbackHttp });
+          const allowedOAuthHosts = parseAllowedOAuthHosts(env.OAUTH_ALLOWED_HOSTS);
+          const result = await service.startOAuthSession(body as any, auth.caller.callerId, now, {
+            allowLoopbackHttp,
+            allowedOAuthHosts,
+          });
           return new Response(JSON.stringify(result), {
             status: 201,
             headers: { ...CORS_HEADERS, "Content-Type": "application/json", "Cache-Control": "no-store" },
@@ -453,8 +571,9 @@ export default {
           const auth = await resolveAndAuthorize(request, env, { tenantId, action: "write" });
           if (auth.denied) return auth.denied;
           const allowLoopbackHttp = env.OAUTH_ALLOW_LOOPBACK_HTTP === "1";
+          const vaultRegistry = await buildRuntimeVaultRegistry(env, service, tenantId);
           const result = await service.completeOAuthSession(body as any, auth.caller.callerId, {
-            vaultRegistry: env.VAULT_REGISTRY,
+            vaultRegistry,
             fetchImpl: env.OAUTH_FETCH,
             allowLoopbackHttp,
             now,

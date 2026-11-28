@@ -235,7 +235,11 @@ function validateVaultEndpointUrl(
   } catch {
     throw new Error("Endpoint URL is invalid");
   }
-  const isLoopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1";
+  const isLoopback =
+    parsed.hostname === "127.0.0.1" ||
+    parsed.hostname === "localhost" ||
+    parsed.hostname === "::1" ||
+    parsed.hostname === "[::1]";
   if (parsed.protocol !== "https:" && !(opts.allowLoopbackHttp && parsed.protocol === "http:" && isLoopback)) {
     throw new Error("Endpoint URL must use https://");
   }
@@ -906,6 +910,11 @@ export function buildOAuthAuthorizeUrl(params: {
 
 export class VaultAdapterRegistry {
   private readonly adapters = new Map<string, VaultAdapter>();
+  private readonly tenantAdapters = new Map<string, VaultAdapter>();
+
+  private static tenantKey(tenantId: string, backendId: string): string {
+    return `${tenantId}\u0000${backendId}`;
+  }
 
   public register(adapter: VaultAdapter): this {
     if (!isNonEmptyString(adapter.backendId) || FORBIDDEN_IDENTIFIER_KEYS.has(adapter.backendId)) {
@@ -915,12 +924,62 @@ export class VaultAdapterRegistry {
     return this;
   }
 
+  public registerForTenant(tenantId: string, adapter: VaultAdapter): this {
+    if (!isNonEmptyString(tenantId) || FORBIDDEN_IDENTIFIER_KEYS.has(tenantId)) {
+      throw new Error("Invalid VaultAdapter tenantId");
+    }
+    if (!isNonEmptyString(adapter.backendId) || FORBIDDEN_IDENTIFIER_KEYS.has(adapter.backendId)) {
+      throw new Error("Invalid VaultAdapter backendId");
+    }
+    this.tenantAdapters.set(VaultAdapterRegistry.tenantKey(tenantId.trim(), adapter.backendId), adapter);
+    return this;
+  }
+
   public get(backendId: string): VaultAdapter | undefined {
     return this.adapters.get(backendId);
   }
 
+  /**
+   * Strict tenant-scoped adapter lookup. Never falls back across tenants or to global unscoped adapters.
+   */
+  public getForTenant(tenantId: string, backendId: string): VaultAdapter | undefined {
+    if (!isNonEmptyString(tenantId) || !isNonEmptyString(backendId)) return undefined;
+    return this.tenantAdapters.get(VaultAdapterRegistry.tenantKey(tenantId.trim(), backendId.trim()));
+  }
+
   public listBackendIds(): string[] {
     return [...this.adapters.keys()].sort();
+  }
+
+  public async resolveForTenant(
+    tenantId: string,
+    vaultUri: string,
+    opts?: { fallbackVaultUri?: string | null; signal?: AbortSignal }
+  ): Promise<ResolvedSecret> {
+    const primary = parseVaultUri(vaultUri);
+    const primaryAdapter = this.getForTenant(tenantId, primary.backendId);
+    if (primaryAdapter) {
+      try {
+        return await primaryAdapter.resolveSecret(primary.raw, { signal: opts?.signal });
+      } catch (primaryErr) {
+        if (opts?.fallbackVaultUri) {
+          const fb = parseVaultUri(opts.fallbackVaultUri);
+          const fbAdapter = this.getForTenant(tenantId, fb.backendId);
+          if (fbAdapter) {
+            return await fbAdapter.resolveSecret(fb.raw, { signal: opts?.signal });
+          }
+        }
+        throw primaryErr;
+      }
+    }
+    if (opts?.fallbackVaultUri) {
+      const fb = parseVaultUri(opts.fallbackVaultUri);
+      const fbAdapter = this.getForTenant(tenantId, fb.backendId);
+      if (fbAdapter) {
+        return await fbAdapter.resolveSecret(fb.raw, { signal: opts?.signal });
+      }
+    }
+    throw new Error("No tenant-scoped vault adapter registered for requested backend");
   }
 
   public async resolve(vaultUri: string, opts?: { fallbackVaultUri?: string | null; signal?: AbortSignal }): Promise<ResolvedSecret> {
