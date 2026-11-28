@@ -16,6 +16,7 @@ import {
   type FetchLike,
 } from "../src/collectors/gsc.js";
 import { parseCollectorCredentials, redactCollectorSecrets } from "../src/collectors/credentials.js";
+import { AccountsPodClient } from "../src/collectors/accounts-client.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const schemaSql = readFileSync(join(here, "..", "schema.sql"), "utf8");
@@ -1959,4 +1960,197 @@ test("Round-5 regression: intra-transaction lease expiry between opening fence a
   );
   assert.equal(Number((await h.db.prepare("SELECT COUNT(*) AS cnt FROM ms_coverage").first<any>())?.cnt ?? 0), 0);
   assert.equal((await sched.getScheduleById("tenant-a", s.scheduleId))?.lastStatus, "planned");
+});
+
+test("M2 accounts-pod integration: sync-from-accounts (dry-run & apply via service binding), overlap surfacing, status enrichment & graceful degradation", async () => {
+  let accountsShouldFail = false;
+  const mockAccountsBinding = {
+    async fetch(input: RequestInfo | URL, init?: RequestInit) {
+      const url = new URL(String(input));
+      assert.equal(init?.redirect, "manual");
+      if (init?.headers && new Headers(init.headers).get("Authorization") !== "Bearer acc_meas_tok_1") {
+        return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+      }
+      if (accountsShouldFail) {
+        return new Response(JSON.stringify({ error: "boom" }), { status: 503 });
+      }
+      assert.equal(url.pathname, "/api/accounts/matrix");
+      assert.equal(url.searchParams.get("tenantId"), "tenant-a");
+      return new Response(
+        JSON.stringify({
+          tenantId: "tenant-a",
+          assets: [
+            {
+              asset: { assetId: "site:alpha.example", assetKind: "site", canonicalName: "alpha.example" },
+              bindingsByProvider: {
+                bing_webmaster: {
+                  count: 2,
+                  hasOverlap: true,
+                  canonical: {
+                    accountId: "acct:bing:huw-quoteotter",
+                    accountLabel: "Bing — huw@quoteotter.com",
+                    ownerEmail: "huw@quoteotter.com",
+                    connectionId: "conn:bing:huw-quoteotter",
+                    externalResourceId: "https://alpha.example/",
+                    vaultBackendId: "infisical-dev",
+                    vaultDriver: "infisical",
+                    vaultUri: "vault://infisical-dev/measurement-pod/BING_API_KEY_HUW_QUOTEOTTER",
+                    connectionStatus: "healthy",
+                  },
+                },
+                gsc: {
+                  count: 1,
+                  hasOverlap: false,
+                  canonical: {
+                    accountId: "acct:gsc:unconfigured",
+                    accountLabel: "GSC Unconfigured",
+                    ownerEmail: "ops@alpha.example",
+                    connectionId: "conn:gsc:unconfigured",
+                    externalResourceId: "sc-domain:alpha.example",
+                    vaultBackendId: "infisical-dev",
+                    vaultDriver: "infisical",
+                    vaultUri: "vault://infisical-dev/gsc/UNCONFIGURED",
+                    connectionStatus: "needs_auth",
+                  },
+                },
+              },
+            },
+          ],
+          accounts: [],
+          vaultBackends: [],
+          summary: { totalAssets: 1, totalAccounts: 1, totalBindings: 3, overlapCount: 1, unboundAssets: 0 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    },
+  };
+
+  const h = await createHarness({
+    collectorCredentials: {
+      "bing-huw-quoteotter": {
+        kind: "bing_api_key",
+        tenantId: "tenant-a",
+        allowedProperties: { "site:alpha.example": ["https://alpha.example/"] },
+        apiKey: syntheticToken("bing-sync"),
+      },
+    },
+  });
+  // Attach mock accounts-pod Cloudflare Service Binding + token
+  (h.env as any).ACCOUNTS_POD = mockAccountsBinding;
+  (h.env as any).ACCOUNTS_POD_TOKEN = "acc_meas_tok_1";
+
+  // 0. Resource-scoped caller (not tenant-wide '*') is denied 403 on tenant-wide sync-from-accounts
+  const deniedSyncRes = await h.apiReq("/api/measurement/collectors/sync-from-accounts", {
+    method: "POST",
+    token: h.alphaToken,
+    body: { tenantId: "tenant-a", dryRun: true, zeroSpendConfirmed: true },
+  });
+  assert.equal(deniedSyncRes.status, 403);
+
+  // 1. Dry-run plans canonical authorized Bing binding and skips unconfigured GSC binding without mutating schedules
+  const dryRes = await h.apiReq("/api/measurement/collectors/sync-from-accounts", {
+    method: "POST",
+    token: h.adminToken,
+    body: { tenantId: "tenant-a", dryRun: true, zeroSpendConfirmed: true },
+  });
+  assert.equal(dryRes.status, 200);
+  assert.equal(dryRes.json.dryRun, true);
+  assert.equal(dryRes.json.accountsSource, "service_binding");
+  assert.equal(dryRes.json.syncedCount, 1);
+  assert.equal(dryRes.json.skippedCount, 1);
+  assert.equal(dryRes.json.overlapCount, 1);
+  assert.equal(dryRes.json.synced[0].credentialRef, "bing-huw-quoteotter");
+  assert.equal(dryRes.json.synced[0].applied, false);
+  assert.equal(dryRes.json.skippedUnconfigured[0].reason, "credential_unconfigured");
+
+  // 2. Apply mode registers schedule idempotently
+  const applyRes = await h.apiReq("/api/measurement/collectors/sync-from-accounts", {
+    method: "POST",
+    token: h.adminToken,
+    body: { tenantId: "tenant-a", dryRun: false, zeroSpendConfirmed: true, maxRowsPerWindow: 2500 },
+  });
+  assert.equal(applyRes.status, 200);
+  assert.equal(applyRes.json.dryRun, false);
+  assert.equal(applyRes.json.syncedCount, 1);
+  assert.equal(applyRes.json.synced[0].applied, true);
+  assert.ok(applyRes.json.synced[0].scheduleId);
+
+  // 3. GET /collectors/status?includeAccounts=1 enriches schedule with accounts-pod vault & overlap metadata
+  const statusRes = await h.apiReq("/api/measurement/collectors/status?tenantId=tenant-a&includeAccounts=1", {
+    token: h.alphaToken,
+  });
+  assert.equal(statusRes.status, 200);
+  assert.equal(statusRes.json.accountsAvailable, true);
+  assert.equal(statusRes.json.accountsOverlaps.length, 1);
+  assert.equal(statusRes.json.items[0].accountsBinding.ownerEmail, "huw@quoteotter.com");
+  assert.equal(statusRes.json.items[0].accountsBinding.vaultBackendId, "infisical-dev");
+  assert.equal(statusRes.json.items[0].accountsBinding.hasOverlap, true);
+
+  // 4. Graceful degradation when accounts-pod is unreachable (status still returns 200!)
+  accountsShouldFail = true;
+  const degradedRes = await h.apiReq("/api/measurement/collectors/status?tenantId=tenant-a&includeAccounts=1", {
+    token: h.alphaToken,
+  });
+  assert.equal(degradedRes.status, 200);
+  assert.equal(degradedRes.json.accountsAvailable, false);
+  assert.equal(degradedRes.json.items.length, 1);
+
+  // 5. Fail-closed when accounts-pod is unconfigured
+  delete (h.env as any).ACCOUNTS_POD;
+  const uncfgRes = await h.apiReq("/api/measurement/collectors/sync-from-accounts", {
+    method: "POST",
+    token: h.adminToken,
+    body: { tenantId: "tenant-a", dryRun: true },
+  });
+  assert.equal(uncfgRes.status, 400);
+
+  // 6. AccountsPodClient HTTP-mode security defenses: redirects blocked, oversized response rejected, tenant mismatch rejected, and resourceId overlap scoping
+  const redirClient = new AccountsPodClient({
+    baseUrl: "https://accounts-pod.example",
+    token: "acc_http_tok_secret",
+    fetchImpl: async () => new Response(null, { status: 302, headers: { Location: "https://evil.example" } }),
+  });
+  await assert.rejects(() => redirClient.fetchCollectorPlan("tenant-a"), /redirect blocked/i);
+
+  const oversizedClient = new AccountsPodClient({
+    baseUrl: "https://accounts-pod.example",
+    token: "acc_http_tok_secret",
+    fetchImpl: async () => new Response("a".repeat(4 * 1024 * 1024 + 64), { status: 200 }),
+  });
+  await assert.rejects(() => oversizedClient.fetchCollectorPlan("tenant-a"), /exceeded/i);
+
+  const mismatchClient = new AccountsPodClient({
+    baseUrl: "https://accounts-pod.example",
+    token: "acc_http_tok_secret",
+    fetchImpl: async () => new Response(JSON.stringify({ tenantId: "tenant-other", assets: [] }), { status: 200 }),
+  });
+  await assert.rejects(() => mismatchClient.fetchCollectorPlan("tenant-a"), /tenantId mismatch/i);
+
+  // Verify overlaps are authorized by resolved measurementResourceId, not raw assetId
+  (h.env as any).ACCOUNTS_POD = {
+    async fetch() {
+      return new Response(
+        JSON.stringify({
+          tenantId: "tenant-a",
+          assets: [
+            {
+              asset: { assetId: "asset:aliased-alpha", assetKind: "site", canonicalName: "alpha.example", metadata: { measurementResourceId: "site:alpha.example" } },
+              bindingsByProvider: { bing_webmaster: { count: 2, hasOverlap: true, canonical: { accountId: "acct:1", externalResourceId: "https://alpha.example/" } } },
+            },
+            {
+              asset: { assetId: "asset:aliased-beta", assetKind: "site", canonicalName: "beta.example", metadata: { measurementResourceId: "site:beta.example" } },
+              bindingsByProvider: { bing_webmaster: { count: 2, hasOverlap: true, canonical: { accountId: "acct:2", externalResourceId: "https://beta.example/" } } },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    },
+  };
+  const scopedStatus = await h.apiReq("/api/measurement/collectors/status?tenantId=tenant-a&includeAccounts=1", {
+    token: h.alphaToken,
+  });
+  assert.equal(scopedStatus.status, 200);
+  assert.equal(scopedStatus.json.accountsOverlaps.length, 1);
+  assert.equal(scopedStatus.json.accountsOverlaps[0].resourceId, "site:alpha.example");
 });
