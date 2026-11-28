@@ -752,7 +752,16 @@ test("HTTP Worker enforces scoped auth on /api/tasks, rejects raw credentials in
     assert.equal((await call("/api/accounts/who-owns?tenantId=tenant-alpha&assetId=site:example.com", { token: alphaAssetScopedToken })).status, 200);
     assert.equal((await call("/api/accounts/who-owns?tenantId=tenant-alpha&assetId=site:other.com", { token: alphaAssetScopedToken })).status, 403);
 
-    // 7. MCP Code Mode execute runs scoped SDK query end-to-end
+    // 7. MCP Code Mode search + execute (runs OS-isolated subprocess on Node >= 26; verifies fail-closed + CODE_LOADER on Node < 26)
+    const searchRes = await call("/mcp", {
+      method: "POST",
+      token: alphaAssetScopedToken,
+      body: { jsonrpc: "2.0", id: 19, method: "tools/call", params: { name: "search", arguments: { query: "whoOwns" } } },
+    });
+    assert.equal(searchRes.status, 200);
+    assert.match(await searchRes.text(), /whoOwns/);
+
+    const majorNode = Number.parseInt(String(process.versions.node || "0").split(".")[0] || "0", 10);
     const codeModeRes = await call("/mcp", {
       method: "POST",
       token: alphaAssetScopedToken,
@@ -768,10 +777,15 @@ test("HTTP Worker enforces scoped auth on /api/tasks, rejects raw credentials in
         },
       },
     });
-    assert.equal(codeModeRes.status, 200);
-    const codeModeJson: any = await codeModeRes.json();
-    assert.ok(!codeModeJson.error);
-    assert.match(JSON.stringify(codeModeJson.result), /vault:\/\/inf-dev\/gcloud\/SA_JSON/);
+    if (majorNode >= 26) {
+      assert.equal(codeModeRes.status, 200);
+      const codeModeJson: any = await codeModeRes.json();
+      assert.ok(!codeModeJson.error);
+      assert.match(JSON.stringify(codeModeJson.result), /vault:\/\/inf-dev\/gcloud\/SA_JSON/);
+    } else {
+      assert.equal(codeModeRes.status, 500);
+      assert.match(await codeModeRes.text(), /requires Node >= 26/);
+    }
 
     // 8. Cockpit UI renders and escapes hostile HTML in an actually rendered column (audit event entity_id)
     assert.equal(
