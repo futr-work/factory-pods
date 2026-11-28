@@ -19,13 +19,28 @@ import {
   ValidationError,
 } from "./service.js";
 import { renderPodUiHtml } from "./ui.js";
-import { assertNoEmbeddedSecretPayload, redactSecrets } from "./vault/adapters.js";
+import {
+  assertNoEmbeddedSecretPayload,
+  BitwardenVaultAdapter,
+  CloudflareSecretVaultAdapter,
+  InfisicalVaultAdapter,
+  LastPassVaultAdapter,
+  OnePasswordConnectVaultAdapter,
+  redactSecrets,
+  VaultAdapterRegistry,
+  type FetchLike,
+} from "./vault/adapters.js";
 import type { AssetKind, TaskRecord } from "./types.js";
 
 export interface Env {
   DB: D1Database | D1DatabaseLike | PodStorage;
   FACTORY_HUB?: { fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> };
   CODE_LOADER?: any;
+  VAULT_REGISTRY?: VaultAdapterRegistry;
+  VAULT_BACKEND_CREDENTIALS?: string;
+  OAUTH_FETCH?: FetchLike;
+  OAUTH_ALLOW_LOOPBACK_HTTP?: string;
+  OAUTH_ALLOWED_HOSTS?: string;
   POD_ID?: string;
   POD_NAME?: string;
   POD_ROLE?: string;
@@ -33,6 +48,110 @@ export interface Env {
   FACTORY_HUB_URL?: string;
   FACTORY_HUB_TOKEN?: string;
   SCOPED_CALLER_GRANTS?: string;
+}
+
+function parseAllowedOAuthHosts(raw: string | undefined): string[] {
+  if (!raw || !raw.trim()) return [];
+  return raw
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+/**
+ * Instantiate tenant-scoped runtime VaultAdapters from Worker secret `VAULT_BACKEND_CREDENTIALS`
+ * paired with non-secret D1 `acc_vault_backends` metadata. Keys in `VAULT_BACKEND_CREDENTIALS`
+ * MUST be tenant-prefixed (`"<tenantId>:<backendId>"`) so tenants can never share adapters.
+ */
+async function buildRuntimeVaultRegistry(
+  env: Env,
+  service: AccountsService,
+  tenantId: string
+): Promise<VaultAdapterRegistry | undefined> {
+  if (env.VAULT_REGISTRY) return env.VAULT_REGISTRY;
+  if (!env.VAULT_BACKEND_CREDENTIALS || !env.VAULT_BACKEND_CREDENTIALS.trim()) return undefined;
+  let creds: Record<string, any>;
+  try {
+    const parsed = JSON.parse(env.VAULT_BACKEND_CREDENTIALS);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    creds = parsed;
+  } catch {
+    return undefined;
+  }
+
+  const registry = new VaultAdapterRegistry();
+  const backends = await service.listVaultBackends(tenantId);
+  const allowLoopbackHttp = env.OAUTH_ALLOW_LOOPBACK_HTTP === "1";
+
+  for (const vb of backends) {
+    if (vb.status === "disabled") continue;
+    const key = `${tenantId}:${vb.backendId}`;
+    const entry = Object.prototype.hasOwnProperty.call(creds, key) ? creds[key] : undefined;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    // Security: credentialed vault endpoints (baseUrl, connectUrl, bridgeUrl) and coordinates MUST come
+    // strictly from operator-controlled VAULT_BACKEND_CREDENTIALS, NEVER from tenant-writable D1 vb.config.
+    try {
+      if (vb.driver === "infisical" && typeof entry.bearerToken === "string") {
+        registry.registerForTenant(
+          tenantId,
+          new InfisicalVaultAdapter({
+            backendId: vb.backendId,
+            baseUrl: typeof entry.baseUrl === "string" && entry.baseUrl.trim() ? entry.baseUrl.trim() : undefined,
+            projectId: typeof entry.projectId === "string" ? entry.projectId : "",
+            environment: typeof entry.environment === "string" ? entry.environment : "",
+            bearerToken: entry.bearerToken,
+            fetchImpl: env.OAUTH_FETCH,
+            allowLoopbackHttp,
+          })
+        );
+      } else if (vb.driver === "onepassword_connect" && typeof entry.connectToken === "string") {
+        registry.registerForTenant(
+          tenantId,
+          new OnePasswordConnectVaultAdapter({
+            backendId: vb.backendId,
+            connectUrl: typeof entry.connectUrl === "string" ? entry.connectUrl : "",
+            connectToken: entry.connectToken,
+            fetchImpl: env.OAUTH_FETCH,
+            allowLoopbackHttp,
+          })
+        );
+      } else if (vb.driver === "lastpass" && typeof entry.authToken === "string") {
+        registry.registerForTenant(
+          tenantId,
+          new LastPassVaultAdapter({
+            backendId: vb.backendId,
+            bridgeUrl: typeof entry.bridgeUrl === "string" ? entry.bridgeUrl : "",
+            authToken: entry.authToken,
+            fetchImpl: env.OAUTH_FETCH,
+            allowLoopbackHttp,
+          })
+        );
+      } else if (vb.driver === "bitwarden" && typeof entry.accessToken === "string") {
+        registry.registerForTenant(
+          tenantId,
+          new BitwardenVaultAdapter({
+            backendId: vb.backendId,
+            bridgeUrl: typeof entry.bridgeUrl === "string" ? entry.bridgeUrl : "",
+            accessToken: entry.accessToken,
+            fetchImpl: env.OAUTH_FETCH,
+            allowLoopbackHttp,
+          })
+        );
+      } else if (vb.driver === "cf_secret" && typeof entry.rawJson === "string") {
+        registry.registerForTenant(
+          tenantId,
+          new CloudflareSecretVaultAdapter({
+            backendId: vb.backendId,
+            rawJson: entry.rawJson,
+          })
+        );
+      }
+    } catch {
+      // Fail closed per adapter: skip malformed backend credentials without crashing unrelated adapters
+    }
+  }
+
+  return registry;
 }
 
 const CORS_HEADERS = {
@@ -412,6 +531,100 @@ export default {
           if (auth.denied) return auth.denied;
           const events = await service.queryAuditEvents(tenantId, sinceSeq, limit);
           return jsonResponse({ tenantId, events }, 200);
+        }
+
+        // Interactive OAuth2 PKCE connect flow (zero-secret D1 control plane)
+        if (url.pathname === "/api/accounts/oauth/providers" && method === "GET") {
+          const tenantId = (url.searchParams.get("tenantId") || "").trim();
+          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "read" });
+          if (auth.denied) return auth.denied;
+          return jsonResponse({ tenantId, providers: service.listOAuthProviderTemplates() }, 200);
+        }
+
+        if (url.pathname === "/api/accounts/oauth/sessions" && method === "GET") {
+          const tenantId = (url.searchParams.get("tenantId") || "").trim();
+          const connectionId = (url.searchParams.get("connectionId") || "").trim() || undefined;
+          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "read" });
+          if (auth.denied) return auth.denied;
+          const sessions = await service.listOAuthSessions(tenantId, connectionId, now);
+          return jsonResponse({ tenantId, sessions }, 200);
+        }
+
+        if (url.pathname === "/api/accounts/oauth/start" && method === "POST") {
+          const body = await parseJsonBody(request);
+          const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
+          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "write" });
+          if (auth.denied) return auth.denied;
+          const allowLoopbackHttp = env.OAUTH_ALLOW_LOOPBACK_HTTP === "1";
+          const allowedOAuthHosts = parseAllowedOAuthHosts(env.OAUTH_ALLOWED_HOSTS);
+          const result = await service.startOAuthSession(body as any, auth.caller.callerId, now, {
+            allowLoopbackHttp,
+            allowedOAuthHosts,
+          });
+          return new Response(JSON.stringify(result), {
+            status: 201,
+            headers: { ...CORS_HEADERS, "Content-Type": "application/json", "Cache-Control": "no-store" },
+          });
+        }
+
+        if (url.pathname === "/api/accounts/oauth/complete" && method === "POST") {
+          const body = await parseJsonBody(request);
+          const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
+          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "write" });
+          if (auth.denied) return auth.denied;
+          const allowLoopbackHttp = env.OAUTH_ALLOW_LOOPBACK_HTTP === "1";
+          const vaultRegistry = await buildRuntimeVaultRegistry(env, service, tenantId);
+          const result = await service.completeOAuthSession(body as any, auth.caller.callerId, {
+            vaultRegistry,
+            fetchImpl: env.OAUTH_FETCH,
+            allowLoopbackHttp,
+            now,
+          });
+          return new Response(JSON.stringify(result), {
+            status: 200,
+            headers: { ...CORS_HEADERS, "Content-Type": "application/json", "Cache-Control": "no-store" },
+          });
+        }
+
+        const cancelOAuthMatch = url.pathname.match(/^\/api\/accounts\/oauth\/sessions\/([^/]+)\/cancel$/);
+        if (cancelOAuthMatch && method === "POST") {
+          const sessionId = decodeURIComponent(cancelOAuthMatch[1]);
+          const body = await parseJsonBody(request);
+          const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
+          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "write" });
+          if (auth.denied) return auth.denied;
+          const record = await service.cancelOAuthSession(tenantId, sessionId, auth.caller.callerId, now);
+          return jsonResponse(record, 200);
+        }
+
+        // Static zero-secret OAuth redirect landing page (never persists or logs code/state server-side)
+        if (url.pathname === "/api/accounts/oauth/callback" && method === "GET") {
+          const hasError = Boolean(url.searchParams.get("error"));
+          const hasCode = Boolean(url.searchParams.get("code"));
+          const hasState = Boolean(url.searchParams.get("state"));
+          const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Accounts Pod — OAuth Callback</title>
+  <style>body{font-family:system-ui,sans-serif;background:#0b0e14;color:#e6edf3;padding:32px;max-width:640px;margin:0 auto}code{color:#79c0ff}</style>
+</head>
+<body>
+  <h1>Accounts Pod OAuth2 Callback</h1>
+  <p>${hasError ? "Provider returned an OAuth error. Return to your operator CLI or dashboard to retry." : hasCode && hasState ? "Authorization code received in browser URL. Complete the handshake via authenticated POST /api/accounts/oauth/complete (no code or token is persisted on this page)." : "Waiting for OAuth provider callback parameters."}</p>
+</body>
+</html>`;
+          return new Response(html, {
+            status: hasError ? 400 : 200,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              "Cache-Control": "no-store",
+              "Referrer-Policy": "no-referrer",
+              "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+              "X-Content-Type-Options": "nosniff",
+            },
+          });
         }
 
         return jsonResponse({ error: "Not found" }, 404);

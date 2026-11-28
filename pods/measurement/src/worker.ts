@@ -20,12 +20,18 @@ import {
 } from "./service.js";
 import { renderPodUiHtml } from "./ui.js";
 import { MeasurementCollectorScheduler } from "./collectors/scheduler.js";
+import { AccountsPodClient, type AccountsPodFetcher } from "./collectors/accounts-client.js";
+import { parseCollectorCredentials, resolveCollectorCredential } from "./collectors/credentials.js";
 import type { FetchLike } from "./collectors/gsc.js";
 import type { CollectorConnector, TaskRecord } from "./types.js";
 
 export interface Env {
   DB: D1Database | D1DatabaseLike | PodStorage;
   FACTORY_HUB?: { fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> };
+  ACCOUNTS_POD?: AccountsPodFetcher;
+  ACCOUNTS_POD_URL?: string;
+  ACCOUNTS_POD_TOKEN?: string;
+  ACCOUNTS_ALLOW_LOOPBACK_HTTP?: string;
   CODE_LOADER?: any;
   POD_ID?: string;
   POD_NAME?: string;
@@ -230,6 +236,19 @@ export default {
             const preDenied = authorizeScopedCaller(preAuthCaller, { tenantId: preTenantId, resourceId: preResourceId, action: "write" }, "measurement-pod");
             if (preDenied) return preDenied;
           }
+        }
+        if (method === "POST" && url.pathname === "/api/measurement/collectors/sync-from-accounts") {
+          preParsedCollectorBody = await parseJsonBody(request);
+          const preTenantId = typeof preParsedCollectorBody.tenantId === "string" ? preParsedCollectorBody.tenantId.trim() : "";
+          if (!preTenantId) {
+            return jsonResponse({ error: "Field 'tenantId' must be a non-empty string" }, 400);
+          }
+          const preDenied = authorizeScopedCaller(
+            preAuthCaller,
+            { tenantId: preTenantId, resourceId: "*", action: "write" },
+            "measurement-pod"
+          );
+          if (preDenied) return preDenied;
         }
         await ensureDbReady(env.DB, db);
         // POST /api/measurement/resources
@@ -519,7 +538,188 @@ export default {
             allowedResourceFilter: (rid: string) =>
               authorizeScopedCaller(caller, { tenantId, resourceId: rid, action: "read" }, "measurement-pod") === null,
           });
+          const includeAccounts = url.searchParams.get("includeAccounts") === "1" || url.searchParams.get("includeAccounts") === "true";
+          if (includeAccounts && (env.ACCOUNTS_POD || env.ACCOUNTS_POD_URL) && env.ACCOUNTS_POD_TOKEN) {
+            try {
+              const credentialsMap = parseCollectorCredentials(env.COLLECTOR_CREDENTIALS);
+              const accountsClient = new AccountsPodClient({
+                serviceBinding: env.ACCOUNTS_POD,
+                baseUrl: env.ACCOUNTS_POD_URL,
+                token: env.ACCOUNTS_POD_TOKEN,
+                fetchImpl: env.COLLECTOR_FETCH,
+                allowLoopbackHttp: env.ACCOUNTS_ALLOW_LOOPBACK_HTTP === "1",
+              });
+              const plan = await accountsClient.fetchCollectorPlan(tenantId, credentialsMap);
+              const byKey = new Map(plan.bindings.map((b) => [`${b.resourceId}|${b.connector}`, b]));
+              const enriched = items.map((item) => {
+                const match = byKey.get(`${item.resourceId}|${item.connector}`);
+                if (!match) return item;
+                return {
+                  ...item,
+                  accountsBinding: {
+                    accountId: match.accountId,
+                    accountLabel: match.accountLabel,
+                    ownerEmail: match.ownerEmail,
+                    vaultBackendId: match.vaultBackendId,
+                    vaultDriver: match.vaultDriver,
+                    vaultUri: match.vaultUri,
+                    connectionStatus: match.connectionStatus,
+                    hasOverlap: match.hasOverlap,
+                  },
+                };
+              });
+              const allowedOverlaps = plan.overlaps.filter(
+                (ov) => authorizeScopedCaller(caller, { tenantId, resourceId: ov.resourceId, action: "read" }, "measurement-pod") === null
+              );
+              return jsonResponse(
+                { items: enriched, accountsAvailable: true, accountsSource: plan.source, accountsOverlaps: allowedOverlaps },
+                200
+              );
+            } catch {
+              return jsonResponse({ items, accountsAvailable: false, accountsStatus: "unavailable" }, 200);
+            }
+          }
           return jsonResponse({ items }, 200);
+        }
+
+        // POST /api/measurement/collectors/sync-from-accounts (sync canonical GSC/Bing schedules from accounts-pod)
+        if (method === "POST" && url.pathname === "/api/measurement/collectors/sync-from-accounts") {
+          const body = preParsedCollectorBody ?? (await parseJsonBody(request));
+          const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
+          const { denied } = await resolveAndAuthorize(request, env, { tenantId, resourceId: "*", action: "write" });
+          if (denied) return denied;
+          if ((!env.ACCOUNTS_POD && !env.ACCOUNTS_POD_URL) || !env.ACCOUNTS_POD_TOKEN) {
+            throw new ValidationError("accounts-pod integration is not configured on measurement-pod");
+          }
+          if (body.dryRun !== undefined && typeof body.dryRun !== "boolean") {
+            throw new ValidationError("Field 'dryRun' must be a boolean");
+          }
+          if (body.zeroSpendConfirmed !== undefined && typeof body.zeroSpendConfirmed !== "boolean") {
+            throw new ValidationError("Field 'zeroSpendConfirmed' must be a boolean");
+          }
+          const dryRun = body.dryRun ?? true;
+          const zeroSpendConfirmed = body.zeroSpendConfirmed ?? false;
+          const brandGroup = typeof body.brandGroup === "string" && body.brandGroup.trim() ? body.brandGroup.trim() : undefined;
+          const gscDimensions = Array.isArray(body.gscDimensions)
+            ? body.gscDimensions.map((d: unknown) => String(d).trim()).filter(Boolean)
+            : ["date", "page", "query"];
+          const maxRowsPerWindow = typeof body.maxRowsPerWindow === "number" ? body.maxRowsPerWindow : 2500;
+          const cadenceSec = typeof body.cadenceSec === "number" ? body.cadenceSec : 86400;
+          const dailyRequestBudget = typeof body.dailyRequestBudget === "number" ? body.dailyRequestBudget : 100;
+
+          const credentialsMap = parseCollectorCredentials(env.COLLECTOR_CREDENTIALS);
+          const accountsClient = new AccountsPodClient({
+            serviceBinding: env.ACCOUNTS_POD,
+            baseUrl: env.ACCOUNTS_POD_URL,
+            token: env.ACCOUNTS_POD_TOKEN,
+            fetchImpl: env.COLLECTOR_FETCH,
+            allowLoopbackHttp: env.ACCOUNTS_ALLOW_LOOPBACK_HTTP === "1",
+          });
+          const plan = await accountsClient.fetchCollectorPlan(tenantId, credentialsMap, { brandGroup });
+          const scheduler = new MeasurementCollectorScheduler(db, service, {
+            collectorCredentialsRaw: env.COLLECTOR_CREDENTIALS,
+            fetchImpl: env.COLLECTOR_FETCH,
+          });
+
+          const synced: Array<{
+            resourceId: string;
+            connector: CollectorConnector;
+            sourceResourceId: string;
+            credentialRef: string;
+            accountId: string;
+            applied: boolean;
+            scheduleId?: string;
+          }> = [];
+          const skippedUnconfigured: Array<{
+            resourceId: string;
+            connector: CollectorConnector;
+            sourceResourceId: string;
+            credentialRef: string;
+            reason: string;
+          }> = [];
+
+          for (const binding of plan.bindings) {
+            const credCheck = resolveCollectorCredential(credentialsMap, {
+              credentialRef: binding.credentialRef,
+              connector: binding.connector,
+              tenantId,
+              resourceId: binding.resourceId,
+              sourceResourceId: binding.sourceResourceId,
+            });
+            if (!credCheck.ok) {
+              skippedUnconfigured.push({
+                resourceId: binding.resourceId,
+                connector: binding.connector,
+                sourceResourceId: binding.sourceResourceId,
+                credentialRef: binding.credentialRef,
+                reason: credCheck.errorClass,
+              });
+              continue;
+            }
+            if (!dryRun) {
+              const existingRes = await db
+                .prepare("SELECT 1 FROM ms_resources WHERE tenant_id = ? AND resource_id = ?")
+                .bind(tenantId, binding.resourceId)
+                .first<any>();
+              if (!existingRes) {
+                await service.registerResource({
+                  tenantId,
+                  resourceId: binding.resourceId,
+                  resourceType: "site",
+                  sourceResourceId: binding.sourceResourceId,
+                  displayName: binding.canonicalName,
+                  activeFrom: new Date().toISOString().slice(0, 10),
+                });
+              }
+              const sched = await scheduler.upsertSchedule({
+                tenantId,
+                resourceId: binding.resourceId,
+                connector: binding.connector,
+                sourceResourceId: binding.sourceResourceId,
+                credentialRef: binding.credentialRef,
+                cadenceSec,
+                dailyRequestBudget,
+                maxRowsPerWindow,
+                dimensions: binding.connector === "gsc" ? gscDimensions : ["date", "query", "page"],
+                zeroSpendConfirmed,
+                enabled: zeroSpendConfirmed,
+              });
+              synced.push({
+                resourceId: binding.resourceId,
+                connector: binding.connector,
+                sourceResourceId: binding.sourceResourceId,
+                credentialRef: binding.credentialRef,
+                accountId: binding.accountId,
+                applied: true,
+                scheduleId: sched.scheduleId,
+              });
+            } else {
+              synced.push({
+                resourceId: binding.resourceId,
+                connector: binding.connector,
+                sourceResourceId: binding.sourceResourceId,
+                credentialRef: binding.credentialRef,
+                accountId: binding.accountId,
+                applied: false,
+              });
+            }
+          }
+
+          return jsonResponse(
+            {
+              tenantId,
+              dryRun,
+              accountsSource: plan.source,
+              totalAssets: plan.totalAssets,
+              syncedCount: synced.length,
+              skippedCount: skippedUnconfigured.length,
+              overlapCount: plan.overlaps.length,
+              synced,
+              skippedUnconfigured,
+              overlaps: plan.overlaps,
+            },
+            200
+          );
         }
 
         // POST /api/measurement/collectors/run (run due schedules or explicit idempotent backfill windows)
