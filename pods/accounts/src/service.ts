@@ -827,6 +827,17 @@ export class AccountsService {
       }
     }
 
+    const collidingSwitchConn = await this.db
+      .prepare(
+        `SELECT connection_id FROM acc_connections
+         WHERE tenant_id = ? AND connection_id <> ? AND (vault_uri = ? OR fallback_vault_uri = ?)`
+      )
+      .bind(tenantId, connectionId, parsedUri.raw, parsedUri.raw)
+      .first<any>();
+    if (collidingSwitchConn) {
+      throw new ConflictError("Target vaultUri is already referenced by another connection in this tenant");
+    }
+
     await this.db
       .prepare(
         `UPDATE acc_connections
@@ -834,6 +845,16 @@ export class AccountsService {
          WHERE tenant_id = ? AND connection_id = ?`
       )
       .bind(vaultBackendId, parsedUri.raw, fallbackUri, now, tenantId, connectionId)
+      .run();
+
+    // Cancel any pending OAuth sessions bound to the old vault_uri so they cannot write to stale paths or revert the migration
+    await this.db
+      .prepare(
+        `UPDATE acc_oauth_sessions
+         SET status = 'cancelled', updated_at = ?
+         WHERE tenant_id = ? AND connection_id = ? AND status = 'pending'`
+      )
+      .bind(now, tenantId, connectionId)
       .run();
 
     await this.recordAudit(
@@ -1884,6 +1905,16 @@ export class AccountsService {
     if (collidingConn) {
       throw new ConflictError("targetVaultUri is referenced by another connection in this tenant");
     }
+    const collidingClientSecretSession = await this.db
+      .prepare(
+        `SELECT session_id FROM acc_oauth_sessions
+         WHERE tenant_id = ? AND client_secret_vault_uri = ? AND status IN ('pending', 'completing') AND expires_at >= ?`
+      )
+      .bind(tenantId, parsedTargetVault.raw, now)
+      .first<any>();
+    if (collidingClientSecretSession) {
+      throw new ConflictError("targetVaultUri is actively bound as a clientSecretVaultUri in this tenant");
+    }
 
     // Bind optional clientSecretVaultUri strictly to this tenant's acc_vault_backends at session start
     let clientSecretVaultUri: string | null = null;
@@ -2149,6 +2180,35 @@ export class AccountsService {
       throw new NotFoundError("Target vault backend no longer exists in tenant");
     }
 
+    // Re-check target vault binding & collisions at completion time to prevent TOCTOU overwrites / migration reversions
+    const currentConnVaultUri = String(connRow.vault_uri);
+    const collidingAtComplete = await this.db
+      .prepare(
+        `SELECT connection_id FROM acc_connections
+         WHERE tenant_id = ? AND connection_id <> ? AND (vault_uri = ? OR fallback_vault_uri = ?)`
+      )
+      .bind(tenantId, String(sessionRow.connection_id), parsedTarget.raw, parsedTarget.raw)
+      .first<any>();
+    const collidingSecretAtComplete = await this.db
+      .prepare(
+        `SELECT session_id FROM acc_oauth_sessions
+         WHERE tenant_id = ? AND session_id <> ? AND client_secret_vault_uri = ?
+           AND status IN ('pending', 'completing') AND expires_at >= ?`
+      )
+      .bind(tenantId, sessionId, parsedTarget.raw, now)
+      .first<any>();
+    if (parsedTarget.raw !== currentConnVaultUri || collidingAtComplete || collidingSecretAtComplete) {
+      await this.db
+        .prepare(
+          `UPDATE acc_oauth_sessions
+           SET status = 'failed', last_error_class = 'vault_uri_changed', updated_at = ?
+           WHERE tenant_id = ? AND session_id = ? AND status = 'pending'`
+        )
+        .bind(now, tenantId, sessionId)
+        .run();
+      throw new ConflictError("OAuth session target vault URI no longer matches the connection or collides with another target");
+    }
+
     if (mode === "broker") {
       const code = typeof input.code === "string" ? input.code.trim() : "";
       if (!code) {
@@ -2297,13 +2357,11 @@ export class AccountsService {
     await this.db
       .prepare(
         `UPDATE acc_connections
-         SET vault_backend_id = ?, vault_uri = ?, scopes_json = ?, oauth_meta_json = ?,
+         SET scopes_json = ?, oauth_meta_json = ?,
              status = 'healthy', last_verified_at = ?, last_error_class = NULL, updated_at = ?
          WHERE tenant_id = ? AND connection_id = ?`
       )
       .bind(
-        parsedTarget.backendId,
-        parsedTarget.raw,
         String(sessionRow.scopes_json || "[]"),
         JSON.stringify(updatedMeta),
         nextVerifiedAt,

@@ -43,5 +43,10 @@ npm run dev
 
 - `FACTORY_HUB_TOKEN` — operator cockpit & mesh auth token.
 - `SCOPED_CALLER_GRANTS` — JSON array of `ScopedCallerConfig` entries (SHA-256 token hashes + explicit tenant/resource/action grants).
-- `VAULT_BACKEND_CREDENTIALS` — optional Worker secret JSON map keyed strictly by `"<tenantId>:<backendId>"` supplying operator-pinned vault endpoints (`baseUrl`, `connectUrl`, `bridgeUrl`, `projectId`, `environment`) and runtime credentials for OAuth broker vault writes (never read from tenant-writable D1 config).
+- `VAULT_BACKEND_CREDENTIALS` — optional Worker secret JSON map keyed strictly by `"<tenantId>:<backendId>"` supplying operator-pinned vault endpoints and runtime credentials for OAuth broker vault writes (never read from tenant-writable D1 config). Expected fields per driver:
+  - `infisical`: `{ "projectId", "environment", "bearerToken", "baseUrl"? }`
+  - `onepassword_connect`: `{ "connectUrl", "connectToken" }`
+  - `lastpass`: `{ "bridgeUrl", "authToken" }`
+  - `bitwarden`: `{ "bridgeUrl", "accessToken" }`
+  - `cf_secret`: `{ "rawJson" }`
 - `OAUTH_ALLOWED_HOSTS` — optional comma-separated allowlist of custom OAuth2 authorize/token hostnames beyond the built-in provider templates (`gsc`, `bing_webmaster`, `github`, `cloudflare`).

@@ -862,9 +862,14 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
       if (url.startsWith("https://app.infisical.com/api/v3/secrets/raw/")) {
         if (init?.method === "POST") {
           const body = JSON.parse(String(init.body || "{}"));
+          assert.equal(body.workspaceId, "proj-operator-pinned", "Runtime Infisical write must use operator-pinned projectId, not D1 config");
+          assert.equal(body.environment, "dev", "Runtime Infisical write must use operator-pinned environment, not D1 config");
           vaultStore.set(`infisical-runtime:${body.secretPath}/${url.split("/").pop()}`, body.secretValue);
           return new Response(JSON.stringify({ secret: { version: 1 } }), { status: 200 });
         }
+        const reqUrl = new URL(url);
+        assert.equal(reqUrl.searchParams.get("workspaceId"), "proj-operator-pinned");
+        assert.equal(reqUrl.searchParams.get("environment"), "dev");
         return new Response(JSON.stringify({ secret: { secretValue: "runtime_client_sec_42", version: 1 } }), { status: 200 });
       }
       assert.ok(url === "https://oauth2.googleapis.com/token" || url === "https://idp.partner.example/oauth/token");
@@ -1293,6 +1298,61 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
       })).status,
       400
     );
+
+    // TOCTOU defense: start -> switch-vault cancels pending session -> complete fails 409 & never reverts vault_uri
+    const toctouStart: any = await (
+      await call("/api/accounts/oauth/start", {
+        method: "POST",
+        token: adminToken,
+        body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:huw", clientId: "toctou-cid", redirectUri: "http://127.0.0.1:8799/cb" },
+      })
+    ).json();
+    assert.equal(
+      (await call("/api/accounts/connections/conn%3Agsc%3Ahuw/switch-vault", {
+        method: "POST",
+        token: adminToken,
+        body: { tenantId: "tenant-oauth", vaultBackendId: "inf-dev", vaultUri: "vault://inf-dev/gsc/OAUTH_HUW_V2" },
+      })).status,
+      200
+    );
+    assert.equal(
+      (await call("/api/accounts/oauth/complete", {
+        method: "POST",
+        token: adminToken,
+        body: { tenantId: "tenant-oauth", sessionId: toctouStart.session.sessionId, state: toctouStart.state, codeVerifier: toctouStart.codeVerifier, mode: "broker", code: "stale_code" },
+      })).status,
+      409
+    );
+    const connAfterSwitch = await db
+      .prepare("SELECT vault_uri FROM acc_connections WHERE tenant_id = 'tenant-oauth' AND connection_id = 'conn:gsc:huw'")
+      .first<any>();
+    assert.equal(connAfterSwitch.vault_uri, "vault://inf-dev/gsc/OAUTH_HUW_V2");
+
+    // Even if connection vault_uri changed out-of-band without cancelling pending session, complete re-checks and rejects 409
+    const toctouStart2: any = await (
+      await call("/api/accounts/oauth/start", {
+        method: "POST",
+        token: adminToken,
+        body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:huw", clientId: "toctou-cid-2", redirectUri: "http://127.0.0.1:8799/cb" },
+      })
+    ).json();
+    await db
+      .prepare("UPDATE acc_connections SET vault_uri = 'vault://inf-dev/gsc/OAUTH_HUW_V3' WHERE tenant_id = 'tenant-oauth' AND connection_id = 'conn:gsc:huw'")
+      .run();
+    assert.equal(
+      (await call("/api/accounts/oauth/complete", {
+        method: "POST",
+        token: adminToken,
+        body: { tenantId: "tenant-oauth", sessionId: toctouStart2.session.sessionId, state: toctouStart2.state, codeVerifier: toctouStart2.codeVerifier, mode: "attest" },
+      })).status,
+      409
+    );
+    const failedToctouRow = await db
+      .prepare("SELECT status, last_error_class FROM acc_oauth_sessions WHERE session_id = ?")
+      .bind(toctouStart2.session.sessionId)
+      .first<any>();
+    assert.equal(failedToctouRow.status, "failed");
+    assert.equal(failedToctouRow.last_error_class, "vault_uri_changed");
 
     // 9. Attest mode preserves exact existing lastVerifiedAt (does not fabricate fresh verification timestamp) + rejects code
     const beforeAttestRow = await db
