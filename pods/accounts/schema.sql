@@ -160,3 +160,33 @@ CREATE TABLE IF NOT EXISTS acc_audit_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_acc_audit_tenant_seq ON acc_audit_events (tenant_id, event_seq);
+
+-- Ephemeral zero-secret OAuth2 PKCE handshake sessions.
+-- Raw state, code_verifier, authorization codes, client secrets, and tokens NEVER live in D1.
+CREATE TABLE IF NOT EXISTS acc_oauth_sessions (
+  tenant_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  connection_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  authorize_endpoint TEXT NOT NULL,
+  token_endpoint TEXT,
+  client_id TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL,
+  scopes_json TEXT NOT NULL DEFAULT '[]',
+  target_vault_uri TEXT NOT NULL,
+  state_sha256 TEXT NOT NULL,
+  code_challenge TEXT NOT NULL,
+  code_challenge_method TEXT NOT NULL DEFAULT 'S256',
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_by TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  completed_at INTEGER,
+  last_error_class TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, session_id),
+  FOREIGN KEY (tenant_id, connection_id) REFERENCES acc_connections (tenant_id, connection_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_acc_oauth_sessions_conn ON acc_oauth_sessions (tenant_id, connection_id, status);
+CREATE INDEX IF NOT EXISTS idx_acc_oauth_sessions_expiry ON acc_oauth_sessions (status, expires_at);

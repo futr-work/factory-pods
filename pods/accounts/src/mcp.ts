@@ -212,6 +212,48 @@ export function createAccountsMcpHandler(env: Record<string, any>, config: PodCo
         return new AccountsService(getDb(ctx.env)).ingestDiscovery(args, caller.callerId, ctx.now);
       },
     },
+    {
+      name: "acc_oauth_start",
+      description: "Start a zero-secret OAuth2 PKCE connect session for a connection and return the provider authorizeUrl and ephemeral handshake state/verifier.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          tenantId: { type: "string" },
+          connectionId: { type: "string" },
+          provider: { type: "string" },
+          authorizeEndpoint: { type: "string" },
+          tokenEndpoint: { type: "string" },
+          clientId: { type: "string" },
+          redirectUri: { type: "string" },
+          scopes: { type: "array", items: { type: "string" } },
+          targetVaultUri: { type: "string" },
+          ttlSec: { type: "number" },
+        },
+        required: ["tenantId", "connectionId", "clientId", "redirectUri"],
+      },
+      handler: async (args, ctx) => {
+        const caller = await requireGrant(ctx.request, ctx.env ?? env, args.tenantId, "write");
+        return new AccountsService(getDb(ctx.env)).startOAuthSession(args, caller.callerId, ctx.now);
+      },
+    },
+    {
+      name: "acc_oauth_status",
+      description: "List non-secret OAuth2 connect sessions and supported OAuth provider templates for a tenant.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          tenantId: { type: "string" },
+          connectionId: { type: "string" },
+        },
+        required: ["tenantId"],
+      },
+      handler: async (args, ctx) => {
+        await requireGrant(ctx.request, ctx.env ?? env, args.tenantId, "read");
+        const svc = new AccountsService(getDb(ctx.env));
+        const sessions = await svc.listOAuthSessions(args.tenantId, args.connectionId, ctx.now);
+        return { tenantId: args.tenantId, sessions, providers: svc.listOAuthProviderTemplates() };
+      },
+    },
   ];
 
   return createEdgeMcpHandler({

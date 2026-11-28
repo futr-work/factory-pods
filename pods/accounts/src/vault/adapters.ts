@@ -1,4 +1,4 @@
-import type { VaultDriver } from "../types.js";
+import type { OAuthProviderTemplate, VaultDriver } from "../types.js";
 
 export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
@@ -735,12 +735,136 @@ function base64UrlEncode(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
-export async function createPkcePair(): Promise<{ codeVerifier: string; codeChallenge: string; method: "S256" }> {
-  const bytes = new Uint8Array(32);
+export function generateRandomBase64Url(byteLength = 32): string {
+  const bytes = new Uint8Array(byteLength);
   crypto.getRandomValues(bytes);
-  const codeVerifier = base64UrlEncode(bytes);
+  return base64UrlEncode(bytes);
+}
+
+export async function computePkceS256Challenge(codeVerifier: string): Promise<string> {
+  if (!isNonEmptyString(codeVerifier)) {
+    throw new Error("codeVerifier must be a non-empty string");
+  }
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(codeVerifier)));
-  return { codeVerifier, codeChallenge: base64UrlEncode(digest), method: "S256" };
+  return base64UrlEncode(digest);
+}
+
+export async function createPkcePair(): Promise<{ codeVerifier: string; codeChallenge: string; method: "S256" }> {
+  const codeVerifier = generateRandomBase64Url(32);
+  const codeChallenge = await computePkceS256Challenge(codeVerifier);
+  return { codeVerifier, codeChallenge, method: "S256" };
+}
+
+export function validateHttpsEndpointUrl(
+  rawUrl: string,
+  opts: { allowLoopbackHttp?: boolean; allowedHosts?: readonly string[]; preserveExactPath?: boolean } = {}
+): string {
+  return validateVaultEndpointUrl(rawUrl, opts);
+}
+
+export const BUILTIN_OAUTH_PROVIDERS: readonly OAuthProviderTemplate[] = Object.freeze([
+  {
+    provider: "gsc",
+    label: "Google Search Console (OAuth2 PKCE)",
+    authorizeEndpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+    tokenEndpoint: "https://oauth2.googleapis.com/token",
+    defaultScopes: ["https://www.googleapis.com/auth/webmasters.readonly"],
+    extraParams: { access_type: "offline", prompt: "consent" },
+  },
+  {
+    provider: "bing_webmaster",
+    label: "Microsoft / Bing Webmaster (OAuth2 PKCE)",
+    authorizeEndpoint: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+    tokenEndpoint: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+    defaultScopes: ["offline_access"],
+  },
+  {
+    provider: "github",
+    label: "GitHub (OAuth2 PKCE)",
+    authorizeEndpoint: "https://github.com/login/oauth/authorize",
+    tokenEndpoint: "https://github.com/login/oauth/access_token",
+    defaultScopes: ["read:user", "repo"],
+  },
+  {
+    provider: "cloudflare",
+    label: "Cloudflare (OAuth2 PKCE)",
+    authorizeEndpoint: "https://dash.cloudflare.com/oauth2/auth",
+    tokenEndpoint: "https://dash.cloudflare.com/oauth2/token",
+    defaultScopes: ["offline_access"],
+  },
+]);
+
+export interface OAuthTokenExchangeResult {
+  accessToken: string;
+  refreshToken?: string;
+  tokenType: string;
+  scope?: string;
+  expiresIn?: number;
+}
+
+export async function exchangeOAuthAuthorizationCode(params: {
+  tokenEndpoint: string;
+  clientId: string;
+  clientSecret?: string;
+  redirectUri: string;
+  code: string;
+  codeVerifier: string;
+  fetchImpl?: FetchLike;
+  allowLoopbackHttp?: boolean;
+  signal?: AbortSignal;
+}): Promise<OAuthTokenExchangeResult> {
+  const endpoint = validateVaultEndpointUrl(params.tokenEndpoint, {
+    allowLoopbackHttp: params.allowLoopbackHttp,
+    preserveExactPath: true,
+  });
+  const redirect = validateVaultEndpointUrl(params.redirectUri, {
+    allowLoopbackHttp: true,
+    preserveExactPath: true,
+  });
+  if (!isNonEmptyString(params.clientId) || !isNonEmptyString(params.code) || !isNonEmptyString(params.codeVerifier)) {
+    throw new Error("OAuth token exchange requires clientId, code, and codeVerifier");
+  }
+  const form = new URLSearchParams();
+  form.set("grant_type", "authorization_code");
+  form.set("client_id", params.clientId.trim());
+  form.set("redirect_uri", redirect);
+  form.set("code", params.code.trim());
+  form.set("code_verifier", params.codeVerifier.trim());
+  const knownSecrets = [params.code.trim(), params.codeVerifier.trim()];
+  if (isNonEmptyString(params.clientSecret)) {
+    form.set("client_secret", params.clientSecret.trim());
+    knownSecrets.push(params.clientSecret.trim());
+  }
+
+  const res = await fetchBoundedVaultJson(
+    params.fetchImpl ?? fetch,
+    endpoint,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json",
+      },
+      body: form.toString(),
+    },
+    knownSecrets,
+    { signal: params.signal }
+  );
+  if (!res.ok || !res.json || typeof res.json !== "object") {
+    throw new Error(`OAuth token exchange failed (HTTP ${res.status})`);
+  }
+  const accessToken = res.json.access_token;
+  const refreshToken = res.json.refresh_token;
+  if (!isNonEmptyString(accessToken) && !isNonEmptyString(refreshToken)) {
+    throw new Error("OAuth token endpoint response omitted access_token and refresh_token");
+  }
+  return {
+    accessToken: isNonEmptyString(accessToken) ? accessToken.trim() : "",
+    refreshToken: isNonEmptyString(refreshToken) ? refreshToken.trim() : undefined,
+    tokenType: isNonEmptyString(res.json.token_type) ? res.json.token_type.trim() : "Bearer",
+    scope: isNonEmptyString(res.json.scope) ? res.json.scope.trim() : undefined,
+    expiresIn: typeof res.json.expires_in === "number" && Number.isFinite(res.json.expires_in) ? Math.floor(res.json.expires_in) : undefined,
+  };
 }
 
 export function buildOAuthAuthorizeUrl(params: {

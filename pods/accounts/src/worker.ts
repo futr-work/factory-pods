@@ -19,13 +19,16 @@ import {
   ValidationError,
 } from "./service.js";
 import { renderPodUiHtml } from "./ui.js";
-import { assertNoEmbeddedSecretPayload, redactSecrets } from "./vault/adapters.js";
+import { assertNoEmbeddedSecretPayload, redactSecrets, type FetchLike, type VaultAdapterRegistry } from "./vault/adapters.js";
 import type { AssetKind, TaskRecord } from "./types.js";
 
 export interface Env {
   DB: D1Database | D1DatabaseLike | PodStorage;
   FACTORY_HUB?: { fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> };
   CODE_LOADER?: any;
+  VAULT_REGISTRY?: VaultAdapterRegistry;
+  OAUTH_FETCH?: FetchLike;
+  OAUTH_ALLOW_LOOPBACK_HTTP?: string;
   POD_ID?: string;
   POD_NAME?: string;
   POD_ROLE?: string;
@@ -412,6 +415,95 @@ export default {
           if (auth.denied) return auth.denied;
           const events = await service.queryAuditEvents(tenantId, sinceSeq, limit);
           return jsonResponse({ tenantId, events }, 200);
+        }
+
+        // Interactive OAuth2 PKCE connect flow (zero-secret D1 control plane)
+        if (url.pathname === "/api/accounts/oauth/providers" && method === "GET") {
+          const tenantId = (url.searchParams.get("tenantId") || "").trim();
+          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "read" });
+          if (auth.denied) return auth.denied;
+          return jsonResponse({ tenantId, providers: service.listOAuthProviderTemplates() }, 200);
+        }
+
+        if (url.pathname === "/api/accounts/oauth/sessions" && method === "GET") {
+          const tenantId = (url.searchParams.get("tenantId") || "").trim();
+          const connectionId = (url.searchParams.get("connectionId") || "").trim() || undefined;
+          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "read" });
+          if (auth.denied) return auth.denied;
+          const sessions = await service.listOAuthSessions(tenantId, connectionId, now);
+          return jsonResponse({ tenantId, sessions }, 200);
+        }
+
+        if (url.pathname === "/api/accounts/oauth/start" && method === "POST") {
+          const body = await parseJsonBody(request);
+          const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
+          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "write" });
+          if (auth.denied) return auth.denied;
+          const allowLoopbackHttp = env.OAUTH_ALLOW_LOOPBACK_HTTP === "1";
+          const result = await service.startOAuthSession(body as any, auth.caller.callerId, now, { allowLoopbackHttp });
+          return new Response(JSON.stringify(result), {
+            status: 201,
+            headers: { ...CORS_HEADERS, "Content-Type": "application/json", "Cache-Control": "no-store" },
+          });
+        }
+
+        if (url.pathname === "/api/accounts/oauth/complete" && method === "POST") {
+          const body = await parseJsonBody(request);
+          const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
+          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "write" });
+          if (auth.denied) return auth.denied;
+          const allowLoopbackHttp = env.OAUTH_ALLOW_LOOPBACK_HTTP === "1";
+          const result = await service.completeOAuthSession(body as any, auth.caller.callerId, {
+            vaultRegistry: env.VAULT_REGISTRY,
+            fetchImpl: env.OAUTH_FETCH,
+            allowLoopbackHttp,
+            now,
+          });
+          return new Response(JSON.stringify(result), {
+            status: 200,
+            headers: { ...CORS_HEADERS, "Content-Type": "application/json", "Cache-Control": "no-store" },
+          });
+        }
+
+        const cancelOAuthMatch = url.pathname.match(/^\/api\/accounts\/oauth\/sessions\/([^/]+)\/cancel$/);
+        if (cancelOAuthMatch && method === "POST") {
+          const sessionId = decodeURIComponent(cancelOAuthMatch[1]);
+          const body = await parseJsonBody(request);
+          const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
+          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "write" });
+          if (auth.denied) return auth.denied;
+          const record = await service.cancelOAuthSession(tenantId, sessionId, auth.caller.callerId, now);
+          return jsonResponse(record, 200);
+        }
+
+        // Static zero-secret OAuth redirect landing page (never persists or logs code/state server-side)
+        if (url.pathname === "/api/accounts/oauth/callback" && method === "GET") {
+          const hasError = Boolean(url.searchParams.get("error"));
+          const hasCode = Boolean(url.searchParams.get("code"));
+          const hasState = Boolean(url.searchParams.get("state"));
+          const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Accounts Pod — OAuth Callback</title>
+  <style>body{font-family:system-ui,sans-serif;background:#0b0e14;color:#e6edf3;padding:32px;max-width:640px;margin:0 auto}code{color:#79c0ff}</style>
+</head>
+<body>
+  <h1>Accounts Pod OAuth2 Callback</h1>
+  <p>${hasError ? "Provider returned an OAuth error. Return to your operator CLI or dashboard to retry." : hasCode && hasState ? "Authorization code received in browser URL. Complete the handshake via authenticated POST /api/accounts/oauth/complete (no code or token is persisted on this page)." : "Waiting for OAuth provider callback parameters."}</p>
+</body>
+</html>`;
+          return new Response(html, {
+            status: hasError ? 400 : 200,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              "Cache-Control": "no-store",
+              "Referrer-Policy": "no-referrer",
+              "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+              "X-Content-Type-Options": "nosniff",
+            },
+          });
         }
 
         return jsonResponse({ error: "Not found" }, 404);

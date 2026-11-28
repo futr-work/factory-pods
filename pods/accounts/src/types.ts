@@ -186,3 +186,52 @@ export interface WhoOwnsResult {
   >;
   missingProviders: string[];
 }
+
+export type OAuthSessionStatus = "pending" | "completing" | "completed" | "cancelled" | "expired" | "failed";
+
+export interface OAuthProviderTemplate {
+  provider: string;
+  label: string;
+  authorizeEndpoint: string;
+  tokenEndpoint: string;
+  defaultScopes: string[];
+  extraParams?: Record<string, string>;
+}
+
+export interface OAuthSessionRecord {
+  tenantId: string;
+  sessionId: string;
+  connectionId: string;
+  provider: string;
+  authorizeEndpoint: string;
+  tokenEndpoint: string | null;
+  clientId: string;
+  redirectUri: string;
+  scopes: string[];
+  targetVaultUri: string;
+  codeChallengeMethod: "S256";
+  status: OAuthSessionStatus;
+  createdBy: string;
+  expiresAt: number;
+  completedAt: number | null;
+  lastErrorClass: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface OAuthStartResult {
+  session: OAuthSessionRecord;
+  authorizeUrl: string;
+  state: string;
+  codeVerifier: string;
+  codeChallenge: string;
+  codeChallengeMethod: "S256";
+}
+
+export interface OAuthCompleteResult {
+  mode: "broker" | "attest";
+  session: OAuthSessionRecord;
+  connection: ConnectionRecord;
+  vaultBackendId: string;
+  targetVaultUri: string;
+}

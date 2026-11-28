@@ -1960,3 +1960,146 @@ test("Round-5 regression: intra-transaction lease expiry between opening fence a
   assert.equal(Number((await h.db.prepare("SELECT COUNT(*) AS cnt FROM ms_coverage").first<any>())?.cnt ?? 0), 0);
   assert.equal((await sched.getScheduleById("tenant-a", s.scheduleId))?.lastStatus, "planned");
 });
+
+test("M2 accounts-pod integration: sync-from-accounts (dry-run & apply via service binding), overlap surfacing, status enrichment & graceful degradation", async () => {
+  let accountsShouldFail = false;
+  const mockAccountsBinding = {
+    async fetch(input: RequestInfo | URL, init?: RequestInit) {
+      const url = new URL(String(input));
+      assert.equal(init?.redirect, "manual");
+      if (init?.headers && new Headers(init.headers).get("Authorization") !== "Bearer acc_meas_tok_1") {
+        return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+      }
+      if (accountsShouldFail) {
+        return new Response(JSON.stringify({ error: "boom" }), { status: 503 });
+      }
+      assert.equal(url.pathname, "/api/accounts/matrix");
+      assert.equal(url.searchParams.get("tenantId"), "tenant-a");
+      return new Response(
+        JSON.stringify({
+          tenantId: "tenant-a",
+          assets: [
+            {
+              asset: { assetId: "site:alpha.example", assetKind: "site", canonicalName: "alpha.example" },
+              bindingsByProvider: {
+                bing_webmaster: {
+                  count: 2,
+                  hasOverlap: true,
+                  canonical: {
+                    accountId: "acct:bing:huw-quoteotter",
+                    accountLabel: "Bing — huw@quoteotter.com",
+                    ownerEmail: "huw@quoteotter.com",
+                    connectionId: "conn:bing:huw-quoteotter",
+                    externalResourceId: "https://alpha.example/",
+                    vaultBackendId: "infisical-dev",
+                    vaultDriver: "infisical",
+                    vaultUri: "vault://infisical-dev/measurement-pod/BING_API_KEY_HUW_QUOTEOTTER",
+                    connectionStatus: "healthy",
+                  },
+                },
+                gsc: {
+                  count: 1,
+                  hasOverlap: false,
+                  canonical: {
+                    accountId: "acct:gsc:unconfigured",
+                    accountLabel: "GSC Unconfigured",
+                    ownerEmail: "ops@alpha.example",
+                    connectionId: "conn:gsc:unconfigured",
+                    externalResourceId: "sc-domain:alpha.example",
+                    vaultBackendId: "infisical-dev",
+                    vaultDriver: "infisical",
+                    vaultUri: "vault://infisical-dev/gsc/UNCONFIGURED",
+                    connectionStatus: "needs_auth",
+                  },
+                },
+              },
+            },
+          ],
+          accounts: [],
+          vaultBackends: [],
+          summary: { totalAssets: 1, totalAccounts: 1, totalBindings: 3, overlapCount: 1, unboundAssets: 0 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    },
+  };
+
+  const h = await createHarness({
+    collectorCredentials: {
+      "bing-huw-quoteotter": {
+        kind: "bing_api_key",
+        tenantId: "tenant-a",
+        allowedProperties: { "site:alpha.example": ["https://alpha.example/"] },
+        apiKey: syntheticToken("bing-sync"),
+      },
+    },
+  });
+  // Attach mock accounts-pod Cloudflare Service Binding + token
+  (h.env as any).ACCOUNTS_POD = mockAccountsBinding;
+  (h.env as any).ACCOUNTS_POD_TOKEN = "acc_meas_tok_1";
+
+  // 0. Resource-scoped caller (not tenant-wide '*') is denied 403 on tenant-wide sync-from-accounts
+  const deniedSyncRes = await h.apiReq("/api/measurement/collectors/sync-from-accounts", {
+    method: "POST",
+    token: h.alphaToken,
+    body: { tenantId: "tenant-a", dryRun: true, zeroSpendConfirmed: true },
+  });
+  assert.equal(deniedSyncRes.status, 403);
+
+  // 1. Dry-run plans canonical authorized Bing binding and skips unconfigured GSC binding without mutating schedules
+  const dryRes = await h.apiReq("/api/measurement/collectors/sync-from-accounts", {
+    method: "POST",
+    token: h.adminToken,
+    body: { tenantId: "tenant-a", dryRun: true, zeroSpendConfirmed: true },
+  });
+  assert.equal(dryRes.status, 200);
+  assert.equal(dryRes.json.dryRun, true);
+  assert.equal(dryRes.json.accountsSource, "service_binding");
+  assert.equal(dryRes.json.syncedCount, 1);
+  assert.equal(dryRes.json.skippedCount, 1);
+  assert.equal(dryRes.json.overlapCount, 1);
+  assert.equal(dryRes.json.synced[0].credentialRef, "bing-huw-quoteotter");
+  assert.equal(dryRes.json.synced[0].applied, false);
+  assert.equal(dryRes.json.skippedUnconfigured[0].reason, "credential_unconfigured");
+
+  // 2. Apply mode registers schedule idempotently
+  const applyRes = await h.apiReq("/api/measurement/collectors/sync-from-accounts", {
+    method: "POST",
+    token: h.adminToken,
+    body: { tenantId: "tenant-a", dryRun: false, zeroSpendConfirmed: true, maxRowsPerWindow: 2500 },
+  });
+  assert.equal(applyRes.status, 200);
+  assert.equal(applyRes.json.dryRun, false);
+  assert.equal(applyRes.json.syncedCount, 1);
+  assert.equal(applyRes.json.synced[0].applied, true);
+  assert.ok(applyRes.json.synced[0].scheduleId);
+
+  // 3. GET /collectors/status?includeAccounts=1 enriches schedule with accounts-pod vault & overlap metadata
+  const statusRes = await h.apiReq("/api/measurement/collectors/status?tenantId=tenant-a&includeAccounts=1", {
+    token: h.alphaToken,
+  });
+  assert.equal(statusRes.status, 200);
+  assert.equal(statusRes.json.accountsAvailable, true);
+  assert.equal(statusRes.json.accountsOverlaps.length, 1);
+  assert.equal(statusRes.json.items[0].accountsBinding.ownerEmail, "huw@quoteotter.com");
+  assert.equal(statusRes.json.items[0].accountsBinding.vaultBackendId, "infisical-dev");
+  assert.equal(statusRes.json.items[0].accountsBinding.hasOverlap, true);
+
+  // 4. Graceful degradation when accounts-pod is unreachable (status still returns 200!)
+  accountsShouldFail = true;
+  const degradedRes = await h.apiReq("/api/measurement/collectors/status?tenantId=tenant-a&includeAccounts=1", {
+    token: h.alphaToken,
+  });
+  assert.equal(degradedRes.status, 200);
+  assert.equal(degradedRes.json.accountsAvailable, false);
+  assert.equal(degradedRes.json.items.length, 1);
+
+  // 5. Fail-closed when accounts-pod is unconfigured
+  delete (h.env as any).ACCOUNTS_POD;
+  const uncfgRes = await h.apiReq("/api/measurement/collectors/sync-from-accounts", {
+    method: "POST",
+    token: h.adminToken,
+    body: { tenantId: "tenant-a", dryRun: true },
+  });
+  assert.equal(uncfgRes.status, 400);
+});
