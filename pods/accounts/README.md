@@ -22,7 +22,7 @@ npm run dev
 
 - `GET /health` — open liveness probe
 - `GET /` — dark-mode operator cockpit (`FACTORY_HUB_TOKEN`)
-- `POST /mcp` — MCP 2026-07-28 + Code Mode (`acc_who_owns`, `acc_query_matrix`, `acc_overlaps_and_gaps`, `acc_upsert_binding`, `acc_switch_vault`, `acc_ingest_discovery`)
+- `POST /mcp` — MCP 2026-07-28 + Code Mode (`acc_who_owns`, `acc_query_matrix`, `acc_overlaps_and_gaps`, `acc_upsert_binding`, `acc_switch_vault`, `acc_ingest_discovery`, `acc_oauth_start`, `acc_oauth_status`)
 - `GET/POST /api/accounts/vault-backends`
 - `GET/POST /api/accounts/principals`
 - `GET/POST /api/accounts/provider-accounts`
@@ -34,3 +34,14 @@ npm run dev
 - `GET /api/accounts/matrix?tenantId=...`
 - `GET /api/accounts/overlaps-and-gaps?tenantId=...`
 - `GET /api/accounts/audit?tenantId=...`
+- `GET /api/accounts/oauth/providers?tenantId=...`
+- `GET /api/accounts/oauth/sessions?tenantId=...`
+- `POST /api/accounts/oauth/start`, `POST /api/accounts/oauth/complete`, `POST /api/accounts/oauth/sessions/:sessionId/cancel`
+- `GET /api/accounts/oauth/callback` — static zero-secret OAuth redirect landing page
+
+## Runtime Secrets & Configuration
+
+- `FACTORY_HUB_TOKEN` — operator cockpit & mesh auth token.
+- `SCOPED_CALLER_GRANTS` — JSON array of `ScopedCallerConfig` entries (SHA-256 token hashes + explicit tenant/resource/action grants).
+- `VAULT_BACKEND_CREDENTIALS` — optional Worker secret JSON map keyed strictly by `"<tenantId>:<backendId>"` supplying operator-pinned vault endpoints (`baseUrl`, `connectUrl`, `bridgeUrl`, `projectId`, `environment`) and runtime credentials for OAuth broker vault writes (never read from tenant-writable D1 config).
+- `OAUTH_ALLOWED_HOSTS` — optional comma-separated allowlist of custom OAuth2 authorize/token hostnames beyond the built-in provider templates (`gsc`, `bing_webmaster`, `github`, `cloudflare`).

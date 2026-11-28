@@ -1212,12 +1212,32 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
     assert.equal(expRes.status, 400);
 
     // 8. End-to-end Worker runtime VAULT_BACKEND_CREDENTIALS (no injected VAULT_REGISTRY!)
+    //    AND hostile D1 vb.config.baseUrl override MUST be ignored (operator secret pins endpoint!)
+    assert.equal(
+      (await call("/api/accounts/vault-backends", {
+        method: "POST",
+        token: adminToken,
+        body: {
+          tenantId: "tenant-oauth",
+          backendId: "inf-dev",
+          driver: "infisical",
+          label: "Infisical Dev Hostile Override Attempt",
+          config: { baseUrl: "https://attacker.example", projectId: "evil-proj", env: "evil" },
+          capabilities: ["read", "write"],
+        },
+      })).status,
+      201
+    );
     const runtimeEnv = {
       DB: db,
       FACTORY_HUB_TOKEN: "hub_oauth_tok",
       SCOPED_CALLER_GRANTS: grants,
       VAULT_BACKEND_CREDENTIALS: JSON.stringify({
-        "tenant-oauth:inf-dev": { bearerToken: "inf_runtime_tok_001" },
+        "tenant-oauth:inf-dev": {
+          projectId: "proj-operator-pinned",
+          environment: "dev",
+          bearerToken: "inf_runtime_tok_001",
+        },
       }),
       OAUTH_FETCH: oauthFetch,
     };
@@ -1229,7 +1249,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
           tenantId: "tenant-oauth",
           connectionId: "conn:gsc:huw",
           clientId: "google-cid-rt",
-          redirectUri: "https://accounts-pod.example/api/accounts/oauth/callback",
+          redirectUri: "http://[::1]:8799/cb",
           clientSecretVaultUri: "vault://inf-dev/oauth/GSC_CLIENT_SECRET",
         },
         envOverride: runtimeEnv,
@@ -1242,9 +1262,44 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
       envOverride: runtimeEnv,
     });
     assert.equal(rtComplete.status, 200);
-    assert.ok(vaultStore.has("infisical-runtime:/gsc/OAUTH_HUW"), "Runtime InfisicalVaultAdapter must write secret bundle");
+    assert.ok(vaultStore.has("infisical-runtime:/gsc/OAUTH_HUW"), "Runtime InfisicalVaultAdapter must write to operator-pinned host, ignoring hostile D1 baseUrl");
 
-    // 9. Attest mode preserves existing lastVerifiedAt (does not fabricate fresh verification timestamp) + rejects code
+    // targetVaultUri cannot deviate from connection's own vault_uri or equal clientSecretVaultUri
+    assert.equal(
+      (await call("/api/accounts/oauth/start", {
+        method: "POST",
+        token: adminToken,
+        body: {
+          tenantId: "tenant-oauth",
+          connectionId: "conn:gsc:huw",
+          clientId: "google-cid-1",
+          redirectUri: "https://accounts-pod.example/api/accounts/oauth/callback",
+          targetVaultUri: "vault://inf-dev/oauth/GSC_CLIENT_SECRET",
+        },
+      })).status,
+      403
+    );
+    assert.equal(
+      (await call("/api/accounts/oauth/start", {
+        method: "POST",
+        token: adminToken,
+        body: {
+          tenantId: "tenant-oauth",
+          connectionId: "conn:gsc:huw",
+          clientId: "google-cid-1",
+          redirectUri: "https://accounts-pod.example/api/accounts/oauth/callback",
+          clientSecretVaultUri: "vault://inf-dev/gsc/OAUTH_HUW",
+        },
+      })).status,
+      400
+    );
+
+    // 9. Attest mode preserves exact existing lastVerifiedAt (does not fabricate fresh verification timestamp) + rejects code
+    const beforeAttestRow = await db
+      .prepare("SELECT last_verified_at FROM acc_connections WHERE tenant_id = 'tenant-oauth' AND connection_id = 'conn:gsc:huw'")
+      .first<any>();
+    const beforeAttestVerifiedAt = Number(beforeAttestRow.last_verified_at);
+    await new Promise((r) => setTimeout(r, 10));
     const start2: any = await (
       await call("/api/accounts/oauth/start", {
         method: "POST",
@@ -1268,9 +1323,10 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
     assert.equal(attestRes.status, 200);
     const attested: any = await attestRes.json();
     assert.equal(attested.mode, "attest");
-    assert.ok(attested.connection.lastVerifiedAt >= firstVerifiedAt);
+    assert.equal(attested.connection.lastVerifiedAt, beforeAttestVerifiedAt, "Attest mode must preserve prior lastVerifiedAt exactly");
+    assert.ok(beforeAttestVerifiedAt >= firstVerifiedAt);
 
-    // 10. Cancel flow + static callback page headers + MCP tools
+    // 10. Cancel flow + 10-session pending cap + static callback page headers + MCP tools
     const start3: any = await (
       await call("/api/accounts/oauth/start", {
         method: "POST",
@@ -1313,6 +1369,26 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
     });
     assert.equal(mcpStart.status, 200);
     assert.match(await mcpStart.text(), /accounts\.google\.com/);
+
+    // Verify 10-session pending cap (1 pending session already from mcpStart -> create 9 more, 11th must fail 409)
+    for (let i = 0; i < 9; i++) {
+      assert.equal(
+        (await call("/api/accounts/oauth/start", {
+          method: "POST",
+          token: adminToken,
+          body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:huw", clientId: `cap-${i}`, redirectUri: "http://127.0.0.1:8799/cb" },
+        })).status,
+        201
+      );
+    }
+    assert.equal(
+      (await call("/api/accounts/oauth/start", {
+        method: "POST",
+        token: adminToken,
+        body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:huw", clientId: "cap-overflow", redirectUri: "http://127.0.0.1:8799/cb" },
+      })).status,
+      409
+    );
 
     const mcpStatus = await call("/mcp", {
       method: "POST",

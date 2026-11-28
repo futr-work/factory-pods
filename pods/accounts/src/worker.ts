@@ -88,15 +88,17 @@ async function buildRuntimeVaultRegistry(
     const key = `${tenantId}:${vb.backendId}`;
     const entry = Object.prototype.hasOwnProperty.call(creds, key) ? creds[key] : undefined;
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    // Security: credentialed vault endpoints (baseUrl, connectUrl, bridgeUrl) and coordinates MUST come
+    // strictly from operator-controlled VAULT_BACKEND_CREDENTIALS, NEVER from tenant-writable D1 vb.config.
     try {
       if (vb.driver === "infisical" && typeof entry.bearerToken === "string") {
         registry.registerForTenant(
           tenantId,
           new InfisicalVaultAdapter({
             backendId: vb.backendId,
-            baseUrl: typeof vb.config.baseUrl === "string" ? vb.config.baseUrl : undefined,
-            projectId: String(vb.config.projectId || entry.projectId || ""),
-            environment: String(vb.config.env || entry.environment || ""),
+            baseUrl: typeof entry.baseUrl === "string" && entry.baseUrl.trim() ? entry.baseUrl.trim() : undefined,
+            projectId: typeof entry.projectId === "string" ? entry.projectId : "",
+            environment: typeof entry.environment === "string" ? entry.environment : "",
             bearerToken: entry.bearerToken,
             fetchImpl: env.OAUTH_FETCH,
             allowLoopbackHttp,
@@ -107,7 +109,7 @@ async function buildRuntimeVaultRegistry(
           tenantId,
           new OnePasswordConnectVaultAdapter({
             backendId: vb.backendId,
-            connectUrl: String(vb.config.connectUrl || entry.connectUrl || ""),
+            connectUrl: typeof entry.connectUrl === "string" ? entry.connectUrl : "",
             connectToken: entry.connectToken,
             fetchImpl: env.OAUTH_FETCH,
             allowLoopbackHttp,
@@ -118,7 +120,7 @@ async function buildRuntimeVaultRegistry(
           tenantId,
           new LastPassVaultAdapter({
             backendId: vb.backendId,
-            bridgeUrl: String(vb.config.bridgeUrl || entry.bridgeUrl || ""),
+            bridgeUrl: typeof entry.bridgeUrl === "string" ? entry.bridgeUrl : "",
             authToken: entry.authToken,
             fetchImpl: env.OAUTH_FETCH,
             allowLoopbackHttp,
@@ -129,7 +131,7 @@ async function buildRuntimeVaultRegistry(
           tenantId,
           new BitwardenVaultAdapter({
             backendId: vb.backendId,
-            bridgeUrl: String(vb.config.bridgeUrl || entry.bridgeUrl || ""),
+            bridgeUrl: typeof entry.bridgeUrl === "string" ? entry.bridgeUrl : "",
             accessToken: entry.accessToken,
             fetchImpl: env.OAUTH_FETCH,
             allowLoopbackHttp,

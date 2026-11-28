@@ -1851,15 +1851,21 @@ export class AccountsService {
       }
     }
 
+    // Target vault URI is strictly pinned to the connection's own vault_uri so OAuth broker writes
+    // cannot overwrite another connection's secret or a shared client_secret path (use switchConnectionVault to migrate).
+    const connectionVaultUri = String(connRow.vault_uri);
     const rawTargetVaultUri =
       typeof input.targetVaultUri === "string" && input.targetVaultUri.trim()
         ? input.targetVaultUri.trim()
-        : String(connRow.vault_uri);
+        : connectionVaultUri;
     let parsedTargetVault;
     try {
       parsedTargetVault = parseVaultUri(rawTargetVaultUri);
     } catch (err: any) {
       throw new ValidationError(err?.message || "Invalid targetVaultUri");
+    }
+    if (parsedTargetVault.raw !== connectionVaultUri) {
+      throw new ForbiddenError("targetVaultUri must match the connection's registered vaultUri");
     }
     const targetBackend = await this.db
       .prepare("SELECT backend_id FROM acc_vault_backends WHERE tenant_id = ? AND backend_id = ?")
@@ -1867,6 +1873,16 @@ export class AccountsService {
       .first<any>();
     if (!targetBackend) {
       throw new NotFoundError("Target vault backend not found in tenant");
+    }
+    const collidingConn = await this.db
+      .prepare(
+        `SELECT connection_id FROM acc_connections
+         WHERE tenant_id = ? AND connection_id <> ? AND (vault_uri = ? OR fallback_vault_uri = ?)`
+      )
+      .bind(tenantId, connectionId, parsedTargetVault.raw, parsedTargetVault.raw)
+      .first<any>();
+    if (collidingConn) {
+      throw new ConflictError("targetVaultUri is referenced by another connection in this tenant");
     }
 
     // Bind optional clientSecretVaultUri strictly to this tenant's acc_vault_backends at session start
@@ -1880,6 +1896,9 @@ export class AccountsService {
         parsedCs = parseVaultUri(input.clientSecretVaultUri);
       } catch (err: any) {
         throw new ValidationError(err?.message || "Invalid clientSecretVaultUri");
+      }
+      if (parsedCs.raw === parsedTargetVault.raw) {
+        throw new ValidationError("clientSecretVaultUri must not equal targetVaultUri");
       }
       const csBackend = await this.db
         .prepare("SELECT backend_id FROM acc_vault_backends WHERE tenant_id = ? AND backend_id = ?")
