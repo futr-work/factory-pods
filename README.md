@@ -18,21 +18,48 @@ Factory Pods is Futr Work’s open-source TypeScript toolkit for building worker
 
 ## ⚡ 60-Second Quickstart
 
-Scaffold a new edge worker pod using the interactive CLI:
+**Prerequisites:** Node.js `>= 22.19.0` (npm workspaces). A Cloudflare account is only required when deploying; local development and tests run offline.
+
+### Option A: Scaffold a standalone pod
 
 ```bash
 npm create @futr-work/factory-pod@latest my-worker
 cd my-worker
 npm install
-npm run dev
+npx wrangler d1 execute DB --local --file=schema.sql
+npm run dev -- --local
 ```
 
 Visit `http://localhost:8787` to see your pod's live dark-mode cockpit (HTTP Basic Auth password: the random `FACTORY_HUB_TOKEN` the scaffolder wrote to `.dev.vars`) and MCP tools.
 
 To deploy globally to your Cloudflare account:
 ```bash
+npx wrangler d1 create my-worker-db   # paste the database_id into wrangler.jsonc
+npx wrangler d1 execute DB --remote --file=schema.sql
+npx wrangler secret put FACTORY_HUB_TOKEN
 npx wrangler deploy
 ```
+
+### Option B: Clone & run from this monorepo
+
+```bash
+git clone https://github.com/futr-work/factory-pods.git
+cd factory-pods
+npm install
+npm test
+```
+
+Run the `starter` pod locally with Wrangler:
+
+```bash
+cd pods/starter
+cp .dev.vars.example .dev.vars
+# Set FACTORY_HUB_TOKEN in .dev.vars (e.g. openssl rand -hex 32)
+npx wrangler d1 execute DB --local --file=schema.sql
+npm run dev -- --local
+```
+
+Every pod ships a `.dev.vars.example` (never commit `.dev.vars`) and a `wrangler.jsonc` with a `REPLACE_WITH_D1_DATABASE_ID` placeholder to fill in before `wrangler deploy`.
 
 ---
 
@@ -45,7 +72,7 @@ Factory Pods run as Cloudflare Workers (V8 isolates) rather than wrapping a head
 | **Idle cost** | No always-on server. Cloudflare bills Workers and D1 by usage; see Cloudflare's current pricing. |
 | **Execution model** | Deterministic API calls and MCP tools, not DOM scraping or browser automation. |
 | **State** | One Cloudflare D1 (SQLite) database per pod. |
-| **Footprint** | One small bundle per pod. `npx wrangler deploy --dry-run` reports 20–40 KiB gzipped for `starter`, `model-governor` and `reception` at the time of writing. |
+| **Footprint** | One small bundle per pod. `npx wrangler deploy --dry-run` reports 20–40 KiB gzipped for `starter` and `model-governor` at the time of writing. |
 | **Protocol** | MCP (Model Context Protocol 2026-07-28), see [Pod Contract](docs/pod-contract.md). |
 | **Shared security** | One auth gate and one Tincan mesh client in `@futr-work/pod-kernel`, used by every pod. |
 
@@ -135,7 +162,7 @@ factory-pods/
 │   ├── kernel/                    # @futr-work/pod-kernel: shared contract types, durable jobs, gates, MCP,
 │                                  #   plus the auth gate and Tincan mesh clients every pod imports
 │   └── create-factory-pod/        # @futr-work/create-factory-pod: the CLI scaffolder
-├── pods/                          # The four reference pods (see table above)
+├── pods/                          # Reference pods (see table above)
 ├── tests/                         # Repository checks: pod.toml manifests, public hygiene
 ├── docs/
 │   ├── architecture.md            # Why edge pods beat browser bots

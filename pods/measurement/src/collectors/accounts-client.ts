@@ -74,7 +74,7 @@ function validateAccountsBaseUrl(rawUrl: string, allowLoopbackHttp = false): str
  * Priority:
  *  1. Explicit `binding.metadata.credentialRef` (if present)
  *  2. Exact match on `connectionId` or stripped `conn:` prefix against `credentialsMap`
- *  3. Normalized colon-to-hyphen form of `connectionId` (e.g. `conn:bing:huw-quoteotter` -> `bing-huw-quoteotter`)
+ *  3. Normalized colon-to-hyphen form of `connectionId` (e.g. `conn:bing:primary` -> `bing-primary`)
  *  4. Matching entry in `credentialsMap` authorized for `(tenantId, resourceId, sourceResourceId, connector)`
  */
 export function resolveCredentialRefForBinding(

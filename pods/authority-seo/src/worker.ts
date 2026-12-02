@@ -8,7 +8,7 @@ import { handleMcpRequest } from "./mcp.js";
 import { TaskRecord } from "./types.js";
 import {
   getPortfolioSweepState,
-  PORTFOLIO_SWEEP_DOMAINS,
+  resolveSweepDomains,
   runPortfolioSweep,
 } from "./portfolio-sweep.js";
 
@@ -26,6 +26,7 @@ interface Env {
   ORRERY_URL?: string;
   INDEXNOW_KEY?: string;
   SERPER_API_KEY?: string;
+  PORTFOLIO_SWEEP_DOMAINS?: string;
 }
 
 export default {
@@ -246,7 +247,7 @@ export default {
       return new Response(
         JSON.stringify({
           podId: config.id,
-          trackedDomains: PORTFOLIO_SWEEP_DOMAINS.length,
+          trackedDomains: resolveSweepDomains(env).length,
           ...state,
         }),
         { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
@@ -291,7 +292,7 @@ export default {
     const tincan = new TincanClient(config, env.FACTORY_HUB);
     const db: PodStorage = toPodStorage(env.DB);
 
-    // 0. Rotating portfolio SEO/AEO sweep on the 4-hour cron (8 sites/run -> full 52-site sweep ~daily)
+    // 0. Rotating portfolio SEO/AEO sweep on the 4-hour cron
     if (event?.cron === "0 */4 * * *") {
       const sweepResult = await runPortfolioSweep(env, db, { batchSize: 8 });
       await tincan.publish("seo.sweep.completed", "pod:pm", {

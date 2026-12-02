@@ -1018,7 +1018,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
         (await call("/api/accounts/principals", {
           method: "POST",
           token: tok,
-          body: { tenantId: tid, principalId: "person:huw", kind: "human", displayName: "Huw", email: "operator@example.com" },
+          body: { tenantId: tid, principalId: "person:owner", kind: "human", displayName: "Owner", email: "owner@example.com" },
         })).status,
         201
       );
@@ -1026,7 +1026,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
         (await call("/api/accounts/provider-accounts", {
           method: "POST",
           token: tok,
-          body: { tenantId: tid, accountId: "acct:gsc:huw", provider: "gsc", ownerPrincipalId: "person:huw", label: "GSC Huw" },
+          body: { tenantId: tid, accountId: "acct:gsc:primary", provider: "gsc", ownerPrincipalId: "person:owner", label: "GSC Primary" },
         })).status,
         201
       );
@@ -1036,11 +1036,11 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
           token: tok,
           body: {
             tenantId: tid,
-            connectionId: "conn:gsc:huw",
-            accountId: "acct:gsc:huw",
+            connectionId: "conn:gsc:primary",
+            accountId: "acct:gsc:primary",
             authType: "oauth2_refresh",
             vaultBackendId: "inf-dev",
-            vaultUri: "vault://inf-dev/gsc/OAUTH_HUW",
+            vaultUri: "vault://inf-dev/gsc/OAUTH_PRIMARY",
             status: "needs_auth",
           },
         })).status,
@@ -1061,7 +1061,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
         token: adminToken,
         body: {
           tenantId: "tenant-oauth",
-          connectionId: "conn:gsc:huw",
+          connectionId: "conn:gsc:primary",
           provider: "github",
           clientId: "google-cid-1",
           redirectUri: "https://accounts-pod.example/api/accounts/oauth/callback",
@@ -1077,7 +1077,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
         token: adminToken,
         body: {
           tenantId: "tenant-oauth",
-          connectionId: "conn:gsc:huw",
+          connectionId: "conn:gsc:primary",
           tokenEndpoint: "https://evil.example/steal",
           clientId: "google-cid-1",
           redirectUri: "https://accounts-pod.example/api/accounts/oauth/callback",
@@ -1092,7 +1092,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
       token: adminToken,
       body: {
         tenantId: "tenant-oauth",
-        connectionId: "conn:gsc:huw",
+        connectionId: "conn:gsc:primary",
         authorizeEndpoint: "https://idp.partner.example/oauth/auth",
         tokenEndpoint: "https://idp.partner.example/oauth/token",
         clientId: "partner-cid-1",
@@ -1113,7 +1113,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
       (await call("/api/accounts/oauth/start", {
         method: "POST",
         token: readToken,
-        body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:huw", clientId: "google-cid-1", redirectUri: "https://accounts-pod.example/api/accounts/oauth/callback" },
+        body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:primary", clientId: "google-cid-1", redirectUri: "https://accounts-pod.example/api/accounts/oauth/callback" },
       })).status,
       403
     );
@@ -1124,7 +1124,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
       token: adminToken,
       body: {
         tenantId: "tenant-oauth",
-        connectionId: "conn:gsc:huw",
+        connectionId: "conn:gsc:primary",
         clientId: "google-cid-1",
         redirectUri: "https://accounts-pod.example/api/accounts/oauth/callback",
         clientSecretVaultUri: "vault://inf-dev/oauth/GSC_CLIENT_SECRET",
@@ -1189,7 +1189,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
         token: otherTenantToken,
         body: {
           tenantId: "tenant-other",
-          connectionId: "conn:gsc:huw",
+          connectionId: "conn:gsc:primary",
           clientId: "other-cid",
           redirectUri: "https://accounts-pod.example/api/accounts/oauth/callback",
           clientSecretVaultUri: "vault://inf-dev/oauth/GSC_CLIENT_SECRET",
@@ -1232,7 +1232,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
     assert.equal(exchangedClientSecret, "mock_client_secret_999");
 
     // Verify token was written into vault backend, NEVER into D1!
-    const storedVaultBlob = vaultStore.get("vault://inf-dev/gsc/OAUTH_HUW");
+    const storedVaultBlob = vaultStore.get("vault://inf-dev/gsc/OAUTH_PRIMARY");
     assert.ok(storedVaultBlob && storedVaultBlob.includes(makeSynthetic("oauth-refresh-never-in-d1")));
     const allDbText = JSON.stringify([
       (await db.prepare("SELECT * FROM acc_oauth_sessions").all()).results,
@@ -1254,7 +1254,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
         await call("/api/accounts/oauth/start", {
           method: "POST",
           token: adminToken,
-          body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:huw", clientId: "google-cid-1", redirectUri: "http://127.0.0.1:8799/cb", clientSecretVaultUri: "vault://inf-dev/oauth/GSC_CLIENT_SECRET" },
+          body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:primary", clientId: "google-cid-1", redirectUri: "http://127.0.0.1:8799/cb", clientSecretVaultUri: "vault://inf-dev/oauth/GSC_CLIENT_SECRET" },
         })
       ).json();
       const failRes = await call("/api/accounts/oauth/complete", {
@@ -1267,7 +1267,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
       assert.ok(!errText.includes("bad_code_leak") && !errText.includes("mock_client_secret_999"), "Failed OAuth reply must not leak secrets or oracle details");
     }
     tokenBehavior = "ok";
-    const connAfterFails = await db.prepare("SELECT status FROM acc_connections WHERE tenant_id = 'tenant-oauth' AND connection_id = 'conn:gsc:huw'").first<any>();
+    const connAfterFails = await db.prepare("SELECT status FROM acc_connections WHERE tenant_id = 'tenant-oauth' AND connection_id = 'conn:gsc:primary'").first<any>();
     assert.equal(connAfterFails.status, "healthy", "Failed re-auth must not downgrade an already healthy connection");
 
     // 7. Session expiry defense (expires_at < now -> 400 and status='expired')
@@ -1275,7 +1275,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
       await call("/api/accounts/oauth/start", {
         method: "POST",
         token: adminToken,
-        body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:huw", clientId: "google-cid-1", redirectUri: "http://127.0.0.1:8799/cb" },
+        body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:primary", clientId: "google-cid-1", redirectUri: "http://127.0.0.1:8799/cb" },
       })
     ).json();
     await db.prepare("UPDATE acc_oauth_sessions SET expires_at = ? WHERE session_id = ?").bind(Date.now() - 5000, expStart.session.sessionId).run();
@@ -1322,7 +1322,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
         token: adminToken,
         body: {
           tenantId: "tenant-oauth",
-          connectionId: "conn:gsc:huw",
+          connectionId: "conn:gsc:primary",
           clientId: "google-cid-rt",
           redirectUri: "http://[::1]:8799/cb",
           clientSecretVaultUri: "vault://inf-dev/oauth/GSC_CLIENT_SECRET",
@@ -1337,7 +1337,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
       envOverride: runtimeEnv,
     });
     assert.equal(rtComplete.status, 200);
-    assert.ok(vaultStore.has("infisical-runtime:/gsc/OAUTH_HUW"), "Runtime InfisicalVaultAdapter must write to operator-pinned host, ignoring hostile D1 baseUrl");
+    assert.ok(vaultStore.has("infisical-runtime:/gsc/OAUTH_PRIMARY"), "Runtime InfisicalVaultAdapter must write to operator-pinned host, ignoring hostile D1 baseUrl");
 
     // targetVaultUri cannot deviate from connection's own vault_uri or equal clientSecretVaultUri
     assert.equal(
@@ -1346,7 +1346,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
         token: adminToken,
         body: {
           tenantId: "tenant-oauth",
-          connectionId: "conn:gsc:huw",
+          connectionId: "conn:gsc:primary",
           clientId: "google-cid-1",
           redirectUri: "https://accounts-pod.example/api/accounts/oauth/callback",
           targetVaultUri: "vault://inf-dev/oauth/GSC_CLIENT_SECRET",
@@ -1360,10 +1360,10 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
         token: adminToken,
         body: {
           tenantId: "tenant-oauth",
-          connectionId: "conn:gsc:huw",
+          connectionId: "conn:gsc:primary",
           clientId: "google-cid-1",
           redirectUri: "https://accounts-pod.example/api/accounts/oauth/callback",
-          clientSecretVaultUri: "vault://inf-dev/gsc/OAUTH_HUW",
+          clientSecretVaultUri: "vault://inf-dev/gsc/OAUTH_PRIMARY",
         },
       })).status,
       400
@@ -1374,14 +1374,14 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
       await call("/api/accounts/oauth/start", {
         method: "POST",
         token: adminToken,
-        body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:huw", clientId: "toctou-cid", redirectUri: "http://127.0.0.1:8799/cb" },
+        body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:primary", clientId: "toctou-cid", redirectUri: "http://127.0.0.1:8799/cb" },
       })
     ).json();
     assert.equal(
-      (await call("/api/accounts/connections/conn%3Agsc%3Ahuw/switch-vault", {
+      (await call("/api/accounts/connections/conn%3Agsc%3Aprimary/switch-vault", {
         method: "POST",
         token: adminToken,
-        body: { tenantId: "tenant-oauth", vaultBackendId: "inf-dev", vaultUri: "vault://inf-dev/gsc/OAUTH_HUW_V2" },
+        body: { tenantId: "tenant-oauth", vaultBackendId: "inf-dev", vaultUri: "vault://inf-dev/gsc/OAUTH_PRIMARY_V2" },
       })).status,
       200
     );
@@ -1394,20 +1394,20 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
       409
     );
     const connAfterSwitch = await db
-      .prepare("SELECT vault_uri FROM acc_connections WHERE tenant_id = 'tenant-oauth' AND connection_id = 'conn:gsc:huw'")
+      .prepare("SELECT vault_uri FROM acc_connections WHERE tenant_id = 'tenant-oauth' AND connection_id = 'conn:gsc:primary'")
       .first<any>();
-    assert.equal(connAfterSwitch.vault_uri, "vault://inf-dev/gsc/OAUTH_HUW_V2");
+    assert.equal(connAfterSwitch.vault_uri, "vault://inf-dev/gsc/OAUTH_PRIMARY_V2");
 
     // Even if connection vault_uri changed out-of-band without cancelling pending session, complete re-checks and rejects 409
     const toctouStart2: any = await (
       await call("/api/accounts/oauth/start", {
         method: "POST",
         token: adminToken,
-        body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:huw", clientId: "toctou-cid-2", redirectUri: "http://127.0.0.1:8799/cb" },
+        body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:primary", clientId: "toctou-cid-2", redirectUri: "http://127.0.0.1:8799/cb" },
       })
     ).json();
     await db
-      .prepare("UPDATE acc_connections SET vault_uri = 'vault://inf-dev/gsc/OAUTH_HUW_V3' WHERE tenant_id = 'tenant-oauth' AND connection_id = 'conn:gsc:huw'")
+      .prepare("UPDATE acc_connections SET vault_uri = 'vault://inf-dev/gsc/OAUTH_PRIMARY_V3' WHERE tenant_id = 'tenant-oauth' AND connection_id = 'conn:gsc:primary'")
       .run();
     assert.equal(
       (await call("/api/accounts/oauth/complete", {
@@ -1426,7 +1426,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
 
     // 9. Attest mode preserves exact existing lastVerifiedAt (does not fabricate fresh verification timestamp) + rejects code
     const beforeAttestRow = await db
-      .prepare("SELECT last_verified_at FROM acc_connections WHERE tenant_id = 'tenant-oauth' AND connection_id = 'conn:gsc:huw'")
+      .prepare("SELECT last_verified_at FROM acc_connections WHERE tenant_id = 'tenant-oauth' AND connection_id = 'conn:gsc:primary'")
       .first<any>();
     const beforeAttestVerifiedAt = Number(beforeAttestRow.last_verified_at);
     await new Promise((r) => setTimeout(r, 10));
@@ -1434,7 +1434,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
       await call("/api/accounts/oauth/start", {
         method: "POST",
         token: adminToken,
-        body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:huw", clientId: "google-cid-1", redirectUri: "http://127.0.0.1:8799/cb" },
+        body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:primary", clientId: "google-cid-1", redirectUri: "http://127.0.0.1:8799/cb" },
       })
     ).json();
     assert.equal(
@@ -1461,7 +1461,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
       await call("/api/accounts/oauth/start", {
         method: "POST",
         token: adminToken,
-        body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:huw", clientId: "google-cid-1", redirectUri: "http://127.0.0.1:8799/cb" },
+        body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:primary", clientId: "google-cid-1", redirectUri: "http://127.0.0.1:8799/cb" },
       })
     ).json();
     const cancelRes = await call(`/api/accounts/oauth/sessions/${encodeURIComponent(start3.session.sessionId)}/cancel`, {
@@ -1490,7 +1490,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
           name: "acc_oauth_start",
           arguments: {
             tenantId: "tenant-oauth",
-            connectionId: "conn:gsc:huw",
+            connectionId: "conn:gsc:primary",
             clientId: "google-cid-mcp",
             redirectUri: "https://accounts-pod.example/api/accounts/oauth/callback",
           },
@@ -1506,7 +1506,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
         (await call("/api/accounts/oauth/start", {
           method: "POST",
           token: adminToken,
-          body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:huw", clientId: `cap-${i}`, redirectUri: "http://127.0.0.1:8799/cb" },
+          body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:primary", clientId: `cap-${i}`, redirectUri: "http://127.0.0.1:8799/cb" },
         })).status,
         201
       );
@@ -1515,7 +1515,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
       (await call("/api/accounts/oauth/start", {
         method: "POST",
         token: adminToken,
-        body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:huw", clientId: "cap-overflow", redirectUri: "http://127.0.0.1:8799/cb" },
+        body: { tenantId: "tenant-oauth", connectionId: "conn:gsc:primary", clientId: "cap-overflow", redirectUri: "http://127.0.0.1:8799/cb" },
       })).status,
       409
     );

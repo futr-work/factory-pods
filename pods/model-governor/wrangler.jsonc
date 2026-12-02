@@ -23,7 +23,7 @@
     ]
   },
   "vars": {
-    // Daily cap (USD) for probing PAID models; tune for your account. for probing PAID models. Free models are always probed.
+    // Daily cap (USD) for probing PAID models; tune for your account. Free models are always probed.
     "PROBE_BUDGET_USD_DAILY": "10"
   },
   "observability": {
