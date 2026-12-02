@@ -1987,14 +1987,14 @@ test("M2 accounts-pod integration: sync-from-accounts (dry-run & apply via servi
                   count: 2,
                   hasOverlap: true,
                   canonical: {
-                    accountId: "acct:bing:huw-quoteotter",
-                    accountLabel: "Bing — huw@quoteotter.com",
-                    ownerEmail: "huw@quoteotter.com",
-                    connectionId: "conn:bing:huw-quoteotter",
+                    accountId: "acct:bing:primary",
+                    accountLabel: "Bing — owner@example.com",
+                    ownerEmail: "owner@example.com",
+                    connectionId: "conn:bing:primary",
                     externalResourceId: "https://alpha.example/",
                     vaultBackendId: "infisical-dev",
                     vaultDriver: "infisical",
-                    vaultUri: "vault://infisical-dev/measurement-pod/BING_API_KEY_HUW_QUOTEOTTER",
+                    vaultUri: "vault://infisical-dev/measurement-pod/BING_API_KEY_PRIMARY",
                     connectionStatus: "healthy",
                   },
                 },
@@ -2027,7 +2027,7 @@ test("M2 accounts-pod integration: sync-from-accounts (dry-run & apply via servi
 
   const h = await createHarness({
     collectorCredentials: {
-      "bing-huw-quoteotter": {
+      "bing-primary": {
         kind: "bing_api_key",
         tenantId: "tenant-a",
         allowedProperties: { "site:alpha.example": ["https://alpha.example/"] },
@@ -2059,7 +2059,7 @@ test("M2 accounts-pod integration: sync-from-accounts (dry-run & apply via servi
   assert.equal(dryRes.json.syncedCount, 1);
   assert.equal(dryRes.json.skippedCount, 1);
   assert.equal(dryRes.json.overlapCount, 1);
-  assert.equal(dryRes.json.synced[0].credentialRef, "bing-huw-quoteotter");
+  assert.equal(dryRes.json.synced[0].credentialRef, "bing-primary");
   assert.equal(dryRes.json.synced[0].applied, false);
   assert.equal(dryRes.json.skippedUnconfigured[0].reason, "credential_unconfigured");
 
@@ -2082,7 +2082,7 @@ test("M2 accounts-pod integration: sync-from-accounts (dry-run & apply via servi
   assert.equal(statusRes.status, 200);
   assert.equal(statusRes.json.accountsAvailable, true);
   assert.equal(statusRes.json.accountsOverlaps.length, 1);
-  assert.equal(statusRes.json.items[0].accountsBinding.ownerEmail, "huw@quoteotter.com");
+  assert.equal(statusRes.json.items[0].accountsBinding.ownerEmail, "owner@example.com");
   assert.equal(statusRes.json.items[0].accountsBinding.vaultBackendId, "infisical-dev");
   assert.equal(statusRes.json.items[0].accountsBinding.hasOverlap, true);
 

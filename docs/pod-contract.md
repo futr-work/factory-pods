@@ -1,6 +1,6 @@
 # The Pod Contract (MCP v2 Specification)
 
-The **Pod Contract** is the interface a pod implements so that any MCP client (Claude Code, Pi-Durable, custom scripts, or orchestrator hubs) can interact with it. The `starter` and `egm-spec` pods implement the five core tools below. Domain pods (`pm`, `git-operator`, `reception`, ...) register their own tools, and `model-governor`, `sentinel-radar` and `pod-optimizer` expose an HTTP API only. Each pod's `pod.toml` lists exactly what it registers; `tests/manifests.test.mjs` enforces it.
+The **Pod Contract** is the interface a pod implements so that any MCP client (Claude Code, custom scripts, or orchestrator hubs) can interact with it. The `starter` pod implements the five core tools below. Domain pods (`authority-seo`, `measurement`, `accounts`) register their own tools, and `model-governor` and `sentinel-radar` expose an HTTP API only. Each pod's `pod.toml` lists exactly what it registers; `tests/manifests.test.mjs` enforces it.
 
 ---
 

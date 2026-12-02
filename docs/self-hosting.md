@@ -7,9 +7,9 @@ Factory Pods are 100% open source. You can self-host any reference pod or custom
 ## 1. Quick Deploy to Cloudflare Workers (Recommended)
 
 ### Prerequisites
-- Node.js 20+
-- Free or Paid [Cloudflare Account](https://dash.cloudflare.com)
-- Cloudflare Wrangler CLI (`npm install -g wrangler`)
+- Node.js `>= 22.19.0`
+- Free or Paid [Cloudflare Account](https://dash.cloudflare.com) (only required for remote deployment; local `wrangler dev` runs without an account)
+- Cloudflare Wrangler CLI (included as a workspace devDependency, or `npm install -g wrangler`)
 
 ### Step-by-Step
 
@@ -27,17 +27,22 @@ Factory Pods are 100% open source. You can self-host any reference pod or custom
 
 3. **Create your D1 database**:
    ```bash
-   npx wrangler d1 create factory-pod-db
+   npx wrangler d1 create worker-pod-db
    ```
    Copy the `database_id` output by Wrangler into your `wrangler.jsonc` file.
 
 4. **Apply initial SQLite schema**:
    ```bash
-   npx wrangler d1 execute factory-pod-db --local --file=schema.sql
-   npx wrangler d1 execute factory-pod-db --remote --file=schema.sql
+   npx wrangler d1 execute DB --local --file=schema.sql
+   npx wrangler d1 execute DB --remote --file=schema.sql
    ```
 
-5. **Deploy globally**:
+5. **Provision the remote auth secret**:
+   ```bash
+   npx wrangler secret put FACTORY_HUB_TOKEN
+   ```
+
+6. **Deploy globally**:
    ```bash
    npx wrangler deploy
    ```
@@ -52,7 +57,10 @@ Every pod includes a dark-mode web cockpit and real-time execution logs.
 
 ```bash
 cd pods/starter
-npm run dev
+cp .dev.vars.example .dev.vars
+# Set FACTORY_HUB_TOKEN in .dev.vars (e.g. openssl rand -hex 32)
+npx wrangler d1 execute DB --local --file=schema.sql
+npm run dev -- --local
 ```
 
 Open `http://localhost:8787` in your browser. You will see the local cockpit, current health metrics, and active task status.

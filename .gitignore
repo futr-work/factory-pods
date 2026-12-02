@@ -5,6 +5,7 @@ dist/
 *.log
 .env
 .env.local
+.dev.vars
 .factory/
 packages/create-factory-pod/templates/
 bun.lock

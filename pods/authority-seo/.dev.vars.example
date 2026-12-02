@@ -2,3 +2,6 @@
 # Generate a secret: openssl rand -hex 32  (copy this file to .dev.vars)
 # Left empty, the pod fails closed: only /health is served.
 FACTORY_HUB_TOKEN=
+# Optional comma-separated list of target URLs for scheduled /api/sweep runs
+# Example: PORTFOLIO_SWEEP_DOMAINS=https://example.com,https://docs.example.com
+PORTFOLIO_SWEEP_DOMAINS=

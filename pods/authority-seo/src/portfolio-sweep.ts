@@ -2,66 +2,24 @@ import { PodStorage } from "@futr-work/pod-kernel/storage";
 import { OrreryConnector, OrreryConnectorEnv } from "./orrery-connector.js";
 
 /**
- * Canonical full active portfolio domains (52 live/active sites across Walter CF,
- * Huw CF, and Netlify/External DNS) for scheduled SEO/AEO sweeps.
- * Excludes lost/dropped domains and cold-email redirect aliases.
+ * Default target domains for scheduled SEO/AEO sweeps.
+ * Configure via the `PORTFOLIO_SWEEP_DOMAINS` env var (comma-separated URLs)
+ * or pass `domains` in the POST /api/sweep request body.
  */
-export const PORTFOLIO_SWEEP_DOMAINS: string[] = [
-  // Walter CF + Netlify / External (GSC /u/2 - walterhudson462@gmail.com)
-  "https://birthverse.com",
-  "https://caryemergencytreeremoval.com",
-  "https://brazenkitchen.com",
-  "https://medsafewaste.com",
-  "https://shredmotoco.com",
-  "https://solarpowersurvey.com",
-  "https://5bestsupplements.com",
-  "https://applyforsavings.com",
-  "https://nailfungusalert.com",
-  "https://aaa-credit.com",
-  "https://backflowfittings.com",
-  "https://blynkstyle.com",
-  "https://cannabiscreate.com",
-  "https://character-toys.co.uk",
-  "https://divisionathletics.com",
-  "https://eesa.app",
-  "https://elritoholdings.com",
-  "https://firehawkcoffee.com",
-  "https://flexformlabs.com",
-  "https://fractionpath.com",
-  "https://funnelventures.com",
-  "https://futr.work",
-  "https://golfinggurus.com",
-  "https://hayekgold.co",
-  "https://homesavingsdirect.com",
-  "https://lifeartwork.com",
-  "https://olivebuildingltd.com",
-  "https://patriotwarrior.org",
-  "https://potlucktime.com",
-  "https://realestateinthesanjuans.com",
-  "https://redcloudventures.co",
-  "https://stock-market-lessons.com",
-  "https://supplementheadquarters.com",
-  "https://usefulspaces.net",
-  "https://werkplaces.com",
-  "https://whitechapel.world",
-  "https://workbot.work",
-  "https://astrologytraining.com",
-  // Huw CF (GSC /u/4 - huw@quoteotter.com)
-  "https://assuredautoinsurance.com",
-  "https://assuredfinalexpense.com",
-  "https://callexchange.io",
-  "https://callfinix.com",
-  "https://healthcoveragepros.com",
-  "https://heritagefamilysolutions.com",
-  "https://insuranceratesfinder.com",
-  "https://mediwells.com",
-  "https://pearlfinancing.com",
-  "https://quoteotter.com",
-  "https://rxrev.com",
-  "https://totalbenefitsguide.com",
-  "https://westhavenpartners.co",
-  "https://yellowtack.com",
-];
+export const PORTFOLIO_SWEEP_DOMAINS: string[] = [];
+
+export function resolveSweepDomains(
+  env?: { PORTFOLIO_SWEEP_DOMAINS?: string }
+): string[] {
+  const raw = env?.PORTFOLIO_SWEEP_DOMAINS;
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    return raw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return PORTFOLIO_SWEEP_DOMAINS;
+}
 
 export interface SweepDomainSummary {
   url: string;
@@ -108,26 +66,41 @@ export async function getPortfolioSweepState(db: PodStorage): Promise<PortfolioS
 }
 
 export async function runPortfolioSweep(
-  env: OrreryConnectorEnv,
+  env: OrreryConnectorEnv & { PORTFOLIO_SWEEP_DOMAINS?: string },
   db: PodStorage,
   options: { batchSize?: number; domains?: string[]; cursor?: number } = {}
 ): Promise<PortfolioSweepResult> {
   const state = await getPortfolioSweepState(db);
-  const totalPortfolio = PORTFOLIO_SWEEP_DOMAINS.length;
+  const configuredDomains = resolveSweepDomains(env);
+  const totalPortfolio = configuredDomains.length;
   const batchSize = Math.max(1, Math.min(options.batchSize ?? 8, 12));
+  const explicitDomains = Array.isArray(options.domains) && options.domains.length > 0;
+
+  if (!explicitDomains && totalPortfolio === 0) {
+    return {
+      sweptCount: 0,
+      cursor: 0,
+      nextCursor: 0,
+      totalPortfolio: 0,
+      results: [],
+    };
+  }
+
   const startCursor =
-    typeof options.cursor === "number" && options.cursor >= 0
-      ? options.cursor % totalPortfolio
-      : state.cursor % totalPortfolio;
+    totalPortfolio > 0
+      ? typeof options.cursor === "number" && options.cursor >= 0
+        ? options.cursor % totalPortfolio
+        : state.cursor % totalPortfolio
+      : 0;
 
   let targets: string[];
   let nextCursor = startCursor;
-  if (Array.isArray(options.domains) && options.domains.length > 0) {
-    targets = options.domains.slice(0, 12);
+  if (explicitDomains) {
+    targets = options.domains!.slice(0, 12);
   } else {
     targets = [];
     for (let i = 0; i < Math.min(batchSize, totalPortfolio); i++) {
-      targets.push(PORTFOLIO_SWEEP_DOMAINS[(startCursor + i) % totalPortfolio]);
+      targets.push(configuredDomains[(startCursor + i) % totalPortfolio]);
     }
     nextCursor = (startCursor + targets.length) % totalPortfolio;
   }
