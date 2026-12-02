@@ -18,7 +18,7 @@ Factory Pods is Futr Work’s open-source TypeScript toolkit for building worker
 
 ## ⚡ 60-Second Quickstart
 
-**Prerequisites:** Node.js `>= 22.16` (npm workspaces). A Cloudflare account is only required when deploying; local development and tests run offline.
+**Prerequisites:** Node.js `>= 22.19.0` (npm workspaces). A Cloudflare account is only required when deploying; local development and tests run offline.
 
 ### Option A: Scaffold a standalone pod
 
@@ -26,7 +26,8 @@ Factory Pods is Futr Work’s open-source TypeScript toolkit for building worker
 npm create @futr-work/factory-pod@latest my-worker
 cd my-worker
 npm install
-npm run dev
+npx wrangler d1 execute DB --local --file=schema.sql
+npm run dev -- --local
 ```
 
 Visit `http://localhost:8787` to see your pod's live dark-mode cockpit (HTTP Basic Auth password: the random `FACTORY_HUB_TOKEN` the scaffolder wrote to `.dev.vars`) and MCP tools.
@@ -34,6 +35,7 @@ Visit `http://localhost:8787` to see your pod's live dark-mode cockpit (HTTP Bas
 To deploy globally to your Cloudflare account:
 ```bash
 npx wrangler d1 create my-worker-db   # paste the database_id into wrangler.jsonc
+npx wrangler d1 execute DB --remote --file=schema.sql
 npx wrangler secret put FACTORY_HUB_TOKEN
 npx wrangler deploy
 ```
@@ -53,7 +55,8 @@ Run the `starter` pod locally with Wrangler:
 cd pods/starter
 cp .dev.vars.example .dev.vars
 # Set FACTORY_HUB_TOKEN in .dev.vars (e.g. openssl rand -hex 32)
-npm run dev
+npx wrangler d1 execute DB --local --file=schema.sql
+npm run dev -- --local
 ```
 
 Every pod ships a `.dev.vars.example` (never commit `.dev.vars`) and a `wrangler.jsonc` with a `REPLACE_WITH_D1_DATABASE_ID` placeholder to fill in before `wrangler deploy`.

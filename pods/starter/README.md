@@ -181,7 +181,8 @@ npm run check # or: npx tsc --noEmit
 
 # Run local development server (copy .dev.vars.example -> .dev.vars and set FACTORY_HUB_TOKEN)
 cp .dev.vars.example .dev.vars
-npm run dev
+npx wrangler d1 execute DB --local --file=schema.sql
+npm run dev -- --local
 ```
 
 ---
