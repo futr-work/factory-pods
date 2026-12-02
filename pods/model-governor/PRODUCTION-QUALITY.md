@@ -4,10 +4,10 @@ Use a completed deliverable or decision as the unit of evaluation. A session can
 
 ## Establish the denominator
 
-For OpenBot, run the local, read-only sampler against a projection database:
+For a deployment that keeps a local task projection database, run the read-only sampler:
 
 ```sh
-python3 bin/sample-openbot-tasks.py /path/to/openbot.db --hours 24 --random 8 --failures 4
+python3 bin/sample-tasks.py /path/to/tasks.db --hours 24 --random 8 --failures 4
 ```
 
 It groups a message by recipient and links its distinct turns to usage records. It emits an unweighted probability sample of the production population and a separate failure-only supplement, plus source records for authorized reviewers to open locally. No prompt bodies or model calls are required. A source message is a proxy: use the owning business system's job ID when one job spans multiple messages or agents. Window membership is by first delivery; status is the latest observed in the local projection. Reproduce the cohort boundary with `--before` and selection with `--seed`. Late usage and status updates can change a subsequent snapshot.
@@ -40,7 +40,7 @@ Run collectors in the trusted operator or validator environment. Each prints an 
 | Collector | Source and coverage | Unknowns |
 | --- | --- | --- |
 | `bin/collect-coding-outcome.py` | Reads a GitHub PR, verifies the local immutable head object, checks named app-qualified CI runs, and collects eligible current-head review decisions. Pass one `--check APP:NAME` per expected check and `--source-receipt FILE` to retain the coverage record. | Missing or nondecisive checks remain unmeasured. GitHub attaches results to the PR head; the CI job may test a merged checkout. A review from a GitHub User account is an account decision. CI success and PR merge do not establish human authorship, publication approval, or which model wrote the patch. |
-| `bin/collect-extraction-outcome.py` | Compares a merged domain inventory against frozen Park.io and Dynadot CSV snapshots. Supply `--park`, `--dynadot`, `--artifact`, the original `--brief`, stable `--task-ref`, and local `--receipts` directory. Counts omissions, extras, duplicates, provenance, listing links and displayed close values. | Measures fidelity to these snapshots. It cannot validate the upstream scraper, domain value, fields outside the rubric, or market coverage. Other extraction schemas require their own reconciler. |
+| `bin/collect-extraction-outcome.py` | Compares a merged domain inventory against frozen Source A and Source B CSV snapshots. Supply `--source-a`, `--source-b`, `--artifact`, the original `--brief`, stable `--task-ref`, and local `--receipts` directory. Counts omissions, extras, duplicates, provenance, listing links and displayed close values. | Measures fidelity to these snapshots. It cannot validate the upstream scraper, domain value, fields outside the rubric, or market coverage. Other extraction schemas require their own reconciler. |
 | `bin/collect-creative-outcome.py MANIFEST.json` | Recomputes both artifact hashes and checks an explicit human A/B verdict against the sealed map. Optional hash-bound per-cut outcome receipts supply measured human edit minutes or publication decisions. `--help` describes the manifest. | A preference supplies neither measured editing time nor authorization to publish. A browser-local vote requires deliberate collection from the reviewer; it is not automatically transmitted. |
 
 For example, from the pod directory:

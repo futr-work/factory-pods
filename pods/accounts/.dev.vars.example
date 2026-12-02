@@ -3,7 +3,7 @@ FACTORY_HUB_TOKEN=replace-with-random-operator-token
 # JSON array of ScopedCallerConfig entries (SHA-256 token hashes + explicit tenant/resource/action grants)
 SCOPED_CALLER_GRANTS=[]
 # Optional JSON map keyed by "<tenantId>:<backendId>" -> operator-controlled vault endpoints & runtime credentials (Worker secrets only, never D1)
-# Example: {"orrery:infisical-dev":{"baseUrl":"https://app.infisical.com","projectId":"...","environment":"dev","bearerToken":"..."}}
+# Example: {"example-audit-service:infisical-dev":{"baseUrl":"https://app.infisical.com","projectId":"...","environment":"dev","bearerToken":"..."}}
 VAULT_BACKEND_CREDENTIALS={}
 # Optional comma-separated host allowlist for custom non-template OAuth2 authorize/token endpoints
 OAUTH_ALLOWED_HOSTS=

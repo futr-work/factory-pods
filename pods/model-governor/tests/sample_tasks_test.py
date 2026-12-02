@@ -3,7 +3,7 @@ import sqlite3
 import unittest
 from pathlib import Path
 
-sample = runpy.run_path(str(Path(__file__).resolve().parents[1] / "bin/sample-openbot-tasks.py"))["sample"]
+sample = runpy.run_path(str(Path(__file__).resolve().parents[1] / "bin/sample-tasks.py"))["sample"]
 
 
 class SampleTest(unittest.TestCase):

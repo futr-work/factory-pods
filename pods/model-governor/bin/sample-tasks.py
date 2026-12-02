@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read an OpenBot production workload and draw a bounded review sample without model calls."""
+"""Read a production agent workload and draw a bounded review sample without model calls."""
 import argparse
 import hashlib
 import json
@@ -51,7 +51,7 @@ def sample(db, start, end, seed, random_n, failure_n, class_map=None):
     for agent, message, deliveries, turns, status, usage_rows, unique_usage_rows in rows:
         # Include the recipient: a message may be delivered to more than one agent.
         key = json.dumps([agent, message], separators=(",", ":")).encode()
-        ref = "openbot:" + hashlib.sha256(key).hexdigest()
+        ref = "agent-client:" + hashlib.sha256(key).hexdigest()
         tasks.append(dict(taskRef=ref, agentId=agent, messageId=message, lastDeliveryStatus=status,
                           deliveries=deliveries, turns=turns, usageRecords=usage_rows))
     def priority(t):
@@ -80,7 +80,7 @@ def sample(db, start, end, seed, random_n, failure_n, class_map=None):
     failed = [t for t in ordered if t["taskRef"] not in selected and t["lastDeliveryStatus"] in ("failed", "interrupted", "cancelled", "canceled")]
     return {
         "cohort": {"firstDeliveryFromUtc": start, "beforeUtc": end, "observedAtUtc": datetime.now(timezone.utc).isoformat()},
-        "taskDefinition": "One originating OpenBot message per recipient. A later new message may belong to the same business job.",
+        "taskDefinition": "One originating agent-client message per recipient. A later new message may belong to the same business job.",
         "tasks": len(tasks), "distinctAgents": len({t["agentId"] for t in tasks}),
         "deliveries": sum(t["deliveries"] for t in tasks),
         "linkedUsageRecords": unique_usage_rows,

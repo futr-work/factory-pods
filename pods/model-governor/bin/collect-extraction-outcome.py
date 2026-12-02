@@ -11,21 +11,21 @@ import sys
 
 RUBRIC = {
     "id": "public-domain-inventory-merge/v1",
-    "population": "Union of case-insensitive domain names in the supplied Park.io and Dynadot page snapshots.",
+    "population": "Union of case-insensitive domain names in the supplied Source A and Source B page snapshots.",
     "checks": {
         "all_captured_domains_included": "Every source domain occurs in the artifact.",
         "only_captured_domains_listed": "Every artifact row has a nonempty captured domain.",
         "unique_extracted_domains": "No captured or unexpected domain appears on more than one output row.",
         "source_labels_match": "Every matched row names exactly the captured sources for that domain.",
         "source_listing_urls_retained": "All original listing URLs occur verbatim in the primary or pipe-separated evidence fields; primary URL belongs to a captured row.",
-        "displayed_close_matches": "Each matched row's primary listing retains its source close time or time-left string. For Dynadot the appended observation timestamp is outside this check.",
+        "displayed_close_matches": "Each matched row's primary listing retains its source close time or time-left string. For Source B the appended observation timestamp is outside this check.",
     },
     "scope": "Matched-row checks require at least one matched row. Prices, scores, supplied extra evidence, market-wide completeness, model identity and human acceptance are unmeasured.",
 }
 LABELS = {
-    frozenset(["park"]): "Park.io",
-    frozenset(["dynadot"]): "Dynadot page 1",
-    frozenset(["park", "dynadot"]): "Park.io + Dynadot",
+    frozenset(["a"]): "Source A",
+    frozenset(["b"]): "Source B page 1",
+    frozenset(["a", "b"]): "Source A + Source B",
 }
 
 
@@ -48,10 +48,10 @@ def csv_records(raw, required):
         yield row
 
 
-def source_inventory(park, dynadot):
+def source_inventory(source_a, source_b):
     domains = defaultdict(dict)
     counts, duplicates = {}, {}
-    for name, data, close in (("park", park, "close_time_as_displayed"), ("dynadot", dynadot, "time_left_as_displayed")):
+    for name, data, close in (("a", source_a, "close_time_as_displayed"), ("b", source_b, "time_left_as_displayed")):
         counts[name] = duplicates[name] = 0
         for row in csv_records(data, ("domain", "listing_url", close)):
             counts[name] += 1
@@ -69,8 +69,8 @@ def source_inventory(park, dynadot):
     return domains, counts, duplicates
 
 
-def reconcile(park, dynadot, artifact):
-    inventory, source_rows, source_duplicates = source_inventory(park, dynadot)
+def reconcile(source_a, source_b, artifact):
+    inventory, source_rows, source_duplicates = source_inventory(source_a, source_b)
     seen = Counter()
     matched = unexpected = blank = bad_label = bad_link = bad_close = 0
     for row in csv_records(artifact, ("domain", "listing_url", "source", "evidence", "close_time_as_displayed")):
@@ -91,7 +91,7 @@ def reconcile(park, dynadot, artifact):
         bad_link += primary not in originals or not originals.issubset(retained)
         displayed = row["close_time_as_displayed"].strip()
         close_matches = any(
-            primary == url and (displayed.partition(" remaining at ")[0] if source == "dynadot" else displayed) == close
+            primary == url and (displayed.partition(" remaining at ")[0] if source == "b" else displayed) == close
             for source, (url, close) in sources.items()
         )
         bad_close += not close_matches
@@ -117,13 +117,13 @@ def reconcile(park, dynadot, artifact):
     return stats, checks
 
 
-def collect(park, dynadot, artifact, brief, task_ref):
+def collect(source_a, source_b, artifact, brief, task_ref):
     if not brief.strip():
         raise ValueError("Provide the actual nonempty task brief")
     if not task_ref or len(task_ref) > 512 or any(ord(c) < 32 or ord(c) == 127 for c in task_ref):
         raise ValueError("Invalid task reference")
-    stats, checks = reconcile(park, dynadot, artifact)
-    sources = {"parkSha256": sha(park), "dynadotSha256": sha(dynadot)}
+    stats, checks = reconcile(source_a, source_b, artifact)
+    sources = {"sourceASha256": sha(source_a), "sourceBSha256": sha(source_b)}
     receipt = {
         "sourceSnapshots": sources, "artifactSha256": sha(artifact),
         "rubric": RUBRIC, "measurements": stats, "passed": checks,
@@ -142,13 +142,13 @@ def collect(park, dynadot, artifact, brief, task_ref):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("park", "dynadot", "artifact", "brief"):
+    for flag in ("source-a", "source-b", "artifact", "brief"):
         parser.add_argument("--" + flag, required=True, type=Path)
     parser.add_argument("--task-ref", required=True, help="Opaque, stable production task reference")
     parser.add_argument("--receipts", type=Path, required=True, help="Local content-addressed measurement directory")
     args = parser.parse_args()
     try:
-        events, receipt = collect(args.park.read_bytes(), args.dynadot.read_bytes(), args.artifact.read_bytes(),
+        events, receipt = collect(args.source_a.read_bytes(), args.source_b.read_bytes(), args.artifact.read_bytes(),
                                   args.brief.read_bytes(), args.task_ref)
         args.receipts.mkdir(mode=0o700, exist_ok=True, parents=True)
         data = canonical(receipt)

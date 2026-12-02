@@ -17,8 +17,8 @@ MODEL = worker.PRIMARY
 NAME = MODEL.partition(":")[2]
 USAGE = {"prompt_tokens": 22, "completion_tokens": 2, "total_tokens": 24, "cost": 0}
 CSV = ("domain,listing_url,source,evidence,close_time_as_displayed\r\n"
-       "example.org,https://a.test/1,Park.io,https://a.test/1,Friday\r\n"
-       "example.net,https://b.test/2,Dynadot page 1,https://b.test/2,1h\r\n")
+       "example.org,https://a.test/1,Source A,https://a.test/1,Friday\r\n"
+       "example.net,https://b.test/2,Source B page 1,https://b.test/2,1h\r\n")
 EMPTY = {"code": "empty_output", "type": "governor_error", "status": 502, "requested_model": MODEL,
          "model": MODEL, "served_model": NAME, "finish_reason": "length", "completion_id": "gen-1",
          "usage": USAGE, "usage_event_id": "use_1"}
@@ -77,11 +77,11 @@ class RecoveryTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         p = Path(self.temp.name)
-        self.args = argparse.Namespace(park=p / "p.csv", dynadot=p / "d.csv", out=p / "run", caller="test",
+        self.args = argparse.Namespace(source_a=p / "a.csv", source_b=p / "b.csv", out=p / "run", caller="test",
                                       model=MODEL, task_ref="stable/original", admin_token_file=None,
                                       client_token_file=None, oauth_on_empty=True)
-        self.args.park.write_bytes(b"domain,listing_url,close_time_as_displayed\nexample.org,https://a.test/1,Friday\n")
-        self.args.dynadot.write_bytes(b"domain,listing_url,time_left_as_displayed\nexample.net,https://b.test/2,1h\n")
+        self.args.source_a.write_bytes(b"domain,listing_url,close_time_as_displayed\nexample.org,https://a.test/1,Friday\n")
+        self.args.source_b.write_bytes(b"domain,listing_url,time_left_as_displayed\nexample.net,https://b.test/2,1h\n")
         self.native_calls = 0
 
     def native(self, prompt, folder, prior):
@@ -133,7 +133,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.native_calls, 0)
         self.assertFalse((self.args.out / "attempt-2").exists())
         # Resume reads the run's frozen sources, even when the original inputs change.
-        self.args.park.write_text("source moved")
+        self.args.source_a.write_text("source moved")
         class AfterReset(datetime):
             @classmethod
             def now(cls, tz=None):

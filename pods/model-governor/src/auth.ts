@@ -3,7 +3,7 @@
 //   - Everything else: Authorization Bearer <FACTORY_HUB_TOKEN> (pods, runners, CLIs), or HTTP Basic with
 //     password = FACTORY_HUB_TOKEN (operator browser).
 //   - Client routes only (chat completions, model list): also Bearer <GOVERNOR_CLIENT_TOKEN>, so an outside OpenAI
-//     client such as OpenBot can use the governor without holding the mesh-wide hub token.
+//     client such as an agent client can use the governor without holding the mesh-wide hub token.
 //   - Admin routes (approve a paid model, set caller budgets, trigger discovery and probes): Bearer
 //     <GOVERNOR_ADMIN_TOKEN> only. Pods share FACTORY_HUB_TOKEN, so a pod must never be able to approve spend (ruling #1).
 //   - Spend reads (GET /api/governor/callers, /api/governor/usage-report): the hub token or the admin token, so the

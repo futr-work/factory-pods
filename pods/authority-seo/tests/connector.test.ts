@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { OrreryConnector } from "../src/orrery-connector.js";
+import { AuditServiceConnector } from "../src/audit-service-connector.js";
 
-test("OrreryConnector falls back gracefully when service is offline", async () => {
-  const connector = new OrreryConnector({ ORRERY_URL: "http://127.0.0.1:9999" });
+test("AuditServiceConnector falls back gracefully when service is offline", async () => {
+  const connector = new AuditServiceConnector({ AUDIT_SERVICE_URL: "http://127.0.0.1:9999" });
   const result = await connector.auditDomain("https://clinic.example.com");
 
   assert.equal(result.status, "fallback_edge_mode");
@@ -12,7 +12,7 @@ test("OrreryConnector falls back gracefully when service is offline", async () =
   assert.ok(result.findings.length > 0);
 });
 
-test("OrreryConnector parses response from service binding or mock fetch", async () => {
+test("AuditServiceConnector parses response from service binding or mock fetch", async () => {
   const mockFetch = async () => {
     return new Response(
       JSON.stringify({
@@ -38,8 +38,8 @@ test("OrreryConnector parses response from service binding or mock fetch", async
     );
   };
 
-  const connector = new OrreryConnector({
-    ORRERY: { fetch: mockFetch as any },
+  const connector = new AuditServiceConnector({
+    AUDIT_SERVICE: { fetch: mockFetch },
     FACTORY_HUB_TOKEN: "mock-token",
   });
 
