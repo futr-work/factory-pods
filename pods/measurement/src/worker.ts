@@ -22,6 +22,9 @@ import { renderPodUiHtml } from "./ui.js";
 import { MeasurementCollectorScheduler } from "./collectors/scheduler.js";
 import { AccountsPodClient, type AccountsPodFetcher } from "./collectors/accounts-client.js";
 import { parseCollectorCredentials, resolveCollectorCredential } from "./collectors/credentials.js";
+import { ingestBuyerPanelRun } from "./collectors/buyer-panels.js";
+import { ingestSerpAioCapture } from "./collectors/serp-aio.js";
+import { ingestAnalyticsOutcomes, ingestPaidAdSpendBatch } from "./collectors/analytics-spend.js";
 import type { FetchLike } from "./collectors/gsc.js";
 import type { CollectorConnector, TaskRecord } from "./types.js";
 
@@ -246,6 +249,23 @@ export default {
           const preDenied = authorizeScopedCaller(
             preAuthCaller,
             { tenantId: preTenantId, resourceId: "*", action: "write" },
+            "measurement-pod"
+          );
+          if (preDenied) return preDenied;
+        }
+        if (
+          method === "POST" &&
+          (url.pathname === "/api/measurement/panels/buyer-questions/ingest" ||
+            url.pathname === "/api/measurement/panels/serp-aio/ingest" ||
+            url.pathname === "/api/measurement/outcomes/analytics/ingest" ||
+            url.pathname === "/api/measurement/spend/ads/ingest")
+        ) {
+          preParsedCollectorBody = await parseJsonBody(request);
+          const preTenantId = typeof preParsedCollectorBody.tenantId === "string" ? preParsedCollectorBody.tenantId.trim() : "";
+          const preResourceId = typeof preParsedCollectorBody.resourceId === "string" ? preParsedCollectorBody.resourceId.trim() : "";
+          const preDenied = authorizeScopedCaller(
+            preAuthCaller,
+            { tenantId: preTenantId, resourceId: preResourceId, action: "write" },
             "measurement-pod"
           );
           if (preDenied) return preDenied;
@@ -775,6 +795,34 @@ export default {
             }
           );
           return jsonResponse({ outcomes }, 200);
+        }
+
+        // POST /api/measurement/panels/buyer-questions/ingest (M3: versioned buyer-question panels by interface)
+        if (method === "POST" && url.pathname === "/api/measurement/panels/buyer-questions/ingest") {
+          const body = preParsedCollectorBody ?? (await parseJsonBody(request));
+          const result = await ingestBuyerPanelRun(service, body as any);
+          return jsonResponse(result, 200);
+        }
+
+        // POST /api/measurement/panels/serp-aio/ingest (M4: SERP rank + Google AIO/AI Mode with stop-before-billable guard)
+        if (method === "POST" && url.pathname === "/api/measurement/panels/serp-aio/ingest") {
+          const body = preParsedCollectorBody ?? (await parseJsonBody(request));
+          const result = await ingestSerpAioCapture(service, body as any);
+          return jsonResponse(result, 200);
+        }
+
+        // POST /api/measurement/outcomes/analytics/ingest (M5: GA4 / PostHog outcomes, zero-PII, versioned referral classifier)
+        if (method === "POST" && url.pathname === "/api/measurement/outcomes/analytics/ingest") {
+          const body = preParsedCollectorBody ?? (await parseJsonBody(request));
+          const result = await ingestAnalyticsOutcomes(service, body as any);
+          return jsonResponse(result, 200);
+        }
+
+        // POST /api/measurement/spend/ads/ingest (M5: read-only paid-ad spend ledger with exact decimals)
+        if (method === "POST" && url.pathname === "/api/measurement/spend/ads/ingest") {
+          const body = preParsedCollectorBody ?? (await parseJsonBody(request));
+          const result = await ingestPaidAdSpendBatch(service, body as any);
+          return jsonResponse(result, 200);
         }
 
         // GET /api/measurement/series
