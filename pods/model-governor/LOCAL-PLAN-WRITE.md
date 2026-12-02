@@ -1,6 +1,6 @@
 # Local Antigravity plan-and-write workflow
 
-Run this workflow once to turn an approved brief into a plan and a written deliverable. It uses the local Google Antigravity CLI's consumer OAuth session. It runs independently of the Cloudflare Worker, OpenBot's provider settings and the fleet scheduler.
+Run this workflow once to turn an approved brief into a plan and a written deliverable. It uses the local Google Antigravity CLI's consumer OAuth session. It runs independently of the Cloudflare Worker, the agent client's provider settings and the fleet scheduler.
 
 From the Model Governor pod directory, use Python 3.9+ on macOS or Linux with a signed-in `agy` CLI on PATH. The CLI and native conversation receipt layout were checked against version 1.5.11.
 

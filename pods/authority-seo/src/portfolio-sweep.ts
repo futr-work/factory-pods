@@ -1,5 +1,5 @@
 import { PodStorage } from "@futr-work/pod-kernel/storage";
-import { OrreryConnector, OrreryConnectorEnv } from "./orrery-connector.js";
+import { AuditServiceConnector, AuditServiceConnectorEnv } from "./audit-service-connector.js";
 
 /**
  * Default target domains for scheduled SEO/AEO sweeps.
@@ -66,7 +66,7 @@ export async function getPortfolioSweepState(db: PodStorage): Promise<PortfolioS
 }
 
 export async function runPortfolioSweep(
-  env: OrreryConnectorEnv & { PORTFOLIO_SWEEP_DOMAINS?: string },
+  env: AuditServiceConnectorEnv & { PORTFOLIO_SWEEP_DOMAINS?: string },
   db: PodStorage,
   options: { batchSize?: number; domains?: string[]; cursor?: number } = {}
 ): Promise<PortfolioSweepResult> {
@@ -105,7 +105,7 @@ export async function runPortfolioSweep(
     nextCursor = (startCursor + targets.length) % totalPortfolio;
   }
 
-  const connector = new OrreryConnector(env);
+  const connector = new AuditServiceConnector(env);
   const results: SweepDomainSummary[] = [];
 
   for (const targetUrl of targets) {

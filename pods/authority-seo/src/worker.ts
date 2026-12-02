@@ -16,14 +16,14 @@ interface Env {
   DB: D1Database | PodStorage;
   AI?: any;
   FACTORY_HUB?: { fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> };
-  ORRERY?: { fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> };
+  AUDIT_SERVICE?: { fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> };
   POD_ID?: string;
   POD_NAME?: string;
   POD_ROLE?: string;
   POD_LOB?: string;
   FACTORY_HUB_URL?: string;
   FACTORY_HUB_TOKEN?: string;
-  ORRERY_URL?: string;
+  AUDIT_SERVICE_URL?: string;
   INDEXNOW_KEY?: string;
   SERPER_API_KEY?: string;
   PORTFOLIO_SWEEP_DOMAINS?: string;
@@ -148,7 +148,7 @@ export default {
               await tincan.publish(evTopic, toPod, payload);
               await logMessage(db, "outbound", evTopic, config.id, toPod, payload);
             },
-            orreryBinding: env.ORRERY,
+            auditServiceBinding: env.AUDIT_SERVICE,
             env,
           });
 
@@ -349,7 +349,7 @@ export default {
             publishEvent: async (evTopic, toPod, pl) => {
               await tincan.publish(evTopic, toPod, pl);
             },
-            orreryBinding: env.ORRERY,
+            auditServiceBinding: env.AUDIT_SERVICE,
             env,
           });
 

@@ -149,7 +149,7 @@ export default {
     // API: List Model Catalog with Pricing and Benchmarks (and OpenAI-compatible /v1/models)
     if (method === "GET" && (url.pathname === "/api/models" || url.pathname === "/v1/models" || url.pathname === "/models" || url.pathname === "/api/inference/models")) {
       if (url.pathname !== "/api/models") {
-        const caller = (request.headers.get("X-Governor-Caller") || "openbot").slice(0, 200);
+        const caller = (request.headers.get("X-Governor-Caller") || "agent-client").slice(0, 200);
         return json({ object: "list", data: await listInferenceModels(db, env, caller) }, 200, corsHeaders);
       }
       const catalog = await getModelCatalog(db);
@@ -379,7 +379,7 @@ export default {
       return json({ callers: await callersToday(db, env) }, 200, corsHeaders);
     }
 
-    // API: OpenAI-compatible chat completions (OpenBot agents, any OpenAI client) and the legacy pod contract.
+    // API: OpenAI-compatible chat completions (agent clients, any OpenAI client) and the legacy pod contract.
     // The body passes upstream unchanged except `model`: tools, tool_choice, parallel_tool_calls, structured
     // content and tool-role messages included. The provider's response (tool_calls, finish_reason) comes back as-is.
     const isOpenAiPath = url.pathname === "/v1/chat/completions" || url.pathname === "/chat/completions" || url.pathname === "/api/inference/chat/completions";
@@ -410,7 +410,7 @@ export default {
       }
       const autoCategory = rawModel.startsWith("auto:") ? rawModel.slice(5) : undefined;
       const pinned = rawModel === "auto" || autoCategory !== undefined ? undefined : rawModel;
-      const callerId = (request.headers.get("X-Governor-Caller") || String(body.podId || "") || "openbot").slice(0, 200);
+      const callerId = (request.headers.get("X-Governor-Caller") || String(body.podId || "") || "agent-client").slice(0, 200);
       const failoverOnDailyQuota = isOpenAiPath && (env.GOVERNOR_QUOTA_FAILOVER_CALLERS ?? "").split(",").some(id => id.trim() === callerId);
       const category = (typeof body.category === "string" ? body.category : undefined) ?? request.headers.get("X-Governor-Category") ?? autoCategory;
 

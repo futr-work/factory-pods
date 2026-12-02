@@ -1,16 +1,16 @@
 /**
- * Orrery Pod Connector
- * 
- * Bridges authority-seo-pod with Orrery's deep crawler, 16-check technical
- * audit engine, and citation classifier.
+ * Audit Service Pod Connector
+ *
+ * Bridges authority-seo-pod with an external audit service's deep crawler,
+ * 16-check technical audit engine, and citation classifier.
  */
 
-export interface OrreryAuditOptions {
+export interface AuditServiceOptions {
   sampleCap?: number;
   requestBudget?: number;
 }
 
-export interface OrreryPageRecord {
+export interface AuditPageRecord {
   id?: string;
   url: string;
   status_code?: number;
@@ -24,7 +24,7 @@ export interface OrreryPageRecord {
   raw_html_only?: boolean;
 }
 
-export interface OrreryFinding {
+export interface AuditFinding {
   id?: string;
   issue_type?: string;
   category?: string;
@@ -35,12 +35,12 @@ export interface OrreryFinding {
   evidence?: Array<{ page_id?: string; url?: string; field?: string; observed?: any }>;
 }
 
-export interface OrreryAuditResult {
+export interface AuditServiceResult {
   url: string;
   status: string;
   pagesCrawled: number;
-  pages: OrreryPageRecord[];
-  findings: OrreryFinding[];
+  pages: AuditPageRecord[];
+  findings: AuditFinding[];
   summary: {
     totalPages: number;
     totalFindings: number;
@@ -50,28 +50,28 @@ export interface OrreryAuditResult {
   };
 }
 
-export interface OrreryConnectorEnv {
-  ORRERY_URL?: string;
-  orreryUrl?: string;
+export interface AuditServiceConnectorEnv {
+  AUDIT_SERVICE_URL?: string;
+  auditServiceUrl?: string;
   FACTORY_HUB_TOKEN?: string;
-  ORRERY?: { fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> };
+  AUDIT_SERVICE?: { fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> };
 }
 
-export class OrreryConnector {
+export class AuditServiceConnector {
   private baseUrl: string;
   private token?: string;
   private serviceBinding?: { fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> };
 
-  constructor(env: OrreryConnectorEnv) {
-    this.baseUrl = (env.orreryUrl || env.ORRERY_URL || "http://127.0.0.1:8787").replace(/\/+$/, "");
+  constructor(env: AuditServiceConnectorEnv) {
+    this.baseUrl = (env.auditServiceUrl || env.AUDIT_SERVICE_URL || "http://127.0.0.1:8787").replace(/\/+$/, "");
     this.token = env.FACTORY_HUB_TOKEN;
-    this.serviceBinding = env.ORRERY;
+    this.serviceBinding = env.AUDIT_SERVICE;
   }
 
   /**
-   * Dispatches a direct technical crawl and audit to Orrery.
+   * Dispatches a direct technical crawl and audit to the configured audit service.
    */
-  public async auditDomain(url: string, options: OrreryAuditOptions = {}): Promise<OrreryAuditResult> {
+  public async auditDomain(url: string, options: AuditServiceOptions = {}): Promise<AuditServiceResult> {
     const payload = {
       url,
       sample_cap: options.sampleCap ?? 10,
@@ -80,7 +80,7 @@ export class OrreryConnector {
 
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
-      "X-Orrery-Connector": "1",
+      "X-Audit-Service-Connector": "1",
     };
     if (this.token) {
       headers["Authorization"] = `Bearer ${this.token}`;
@@ -98,7 +98,7 @@ export class OrreryConnector {
 
       if (!resp.ok) {
         const text = await resp.text();
-        throw new Error(`Orrery audit request failed with status ${resp.status}: ${text}`);
+        throw new Error(`Audit service request failed with status ${resp.status}: ${text}`);
       }
 
       const data = (await resp.json()) as any;
@@ -122,26 +122,26 @@ export class OrreryConnector {
         try {
           return await this.liveEdgeAudit(url);
         } catch (edgeErr: any) {
-          console.warn(`[OrreryConnector] Edge audit failed (${edgeErr?.message || edgeErr}). Using structured fallback.`);
+          console.warn(`[AuditServiceConnector] Edge audit failed (${edgeErr?.message || edgeErr}). Using structured fallback.`);
         }
       }
-      console.warn(`[OrreryConnector] Direct audit failed (${msg}). Using structured fallback analysis.`);
+      console.warn(`[AuditServiceConnector] Direct audit failed (${msg}). Using structured fallback analysis.`);
       return this.fallbackAnalysis(url);
     }
   }
 
   /**
    * Executes a live edge technical SEO/AEO crawl directly from the Cloudflare Worker
-   * when the Orrery container is gated behind Cloudflare Access or asleep.
+   * when the remote audit service is gated behind Cloudflare Access or asleep.
    */
-  public async liveEdgeAudit(url: string): Promise<OrreryAuditResult> {
+  public async liveEdgeAudit(url: string): Promise<AuditServiceResult> {
     const parsed = new URL(url);
     const origin = parsed.origin;
     const [homeResp, robotsResp, sitemapResp, llmsResp] = await Promise.all([
-      fetch(url, { headers: { "User-Agent": "AuthoritySeoPod-OrreryEdge/2.0" } }),
-      fetch(`${origin}/robots.txt`, { headers: { "User-Agent": "AuthoritySeoPod-OrreryEdge/2.0" } }).catch(() => null),
-      fetch(`${origin}/sitemap.xml`, { headers: { "User-Agent": "AuthoritySeoPod-OrreryEdge/2.0" } }).catch(() => null),
-      fetch(`${origin}/llms.txt`, { headers: { "User-Agent": "AuthoritySeoPod-OrreryEdge/2.0" } }).catch(() => null),
+      fetch(url, { headers: { "User-Agent": "AuthoritySeoPod-AuditServiceEdge/2.0" } }),
+      fetch(`${origin}/robots.txt`, { headers: { "User-Agent": "AuthoritySeoPod-AuditServiceEdge/2.0" } }).catch(() => null),
+      fetch(`${origin}/sitemap.xml`, { headers: { "User-Agent": "AuthoritySeoPod-AuditServiceEdge/2.0" } }).catch(() => null),
+      fetch(`${origin}/llms.txt`, { headers: { "User-Agent": "AuthoritySeoPod-AuditServiceEdge/2.0" } }).catch(() => null),
     ]);
 
     const html = await homeResp.text();
@@ -191,7 +191,7 @@ export class OrreryConnector {
     const hasSitemap = Boolean(sitemapResp && sitemapResp.ok);
     const hasLlmsTxt = Boolean(llmsResp && llmsResp.ok);
 
-    const findings: OrreryFinding[] = [];
+    const findings: AuditFinding[] = [];
     if (!titleMatch?.[1]?.trim()) {
       findings.push({ severity: "critical", issue_type: "missing_title", title: "Missing <title> tag", summary: "Page is missing a <title> element." });
     }
@@ -217,7 +217,7 @@ export class OrreryConnector {
       findings.push({ severity: "low", issue_type: "missing_llms_txt", title: "Missing llms.txt", summary: `${origin}/llms.txt not found for AI crawler discovery.` });
     }
 
-    const pageRecord: OrreryPageRecord = {
+    const pageRecord: AuditPageRecord = {
       url,
       status_code: homeResp.status,
       title: titleMatch?.[1]?.trim() || "",
@@ -246,9 +246,9 @@ export class OrreryConnector {
   }
 
   /**
-   * Lightweight fallback analysis in edge contexts if Orrery is offline.
+   * Lightweight fallback analysis in edge contexts if the audit service is offline.
    */
-  public fallbackAnalysis(url: string): OrreryAuditResult {
+  public fallbackAnalysis(url: string): AuditServiceResult {
     let domain = "target.domain";
     try {
       domain = new URL(url).hostname;
@@ -272,7 +272,7 @@ export class OrreryConnector {
           severity: "warning",
           issue_type: "connector_fallback",
           title: "Edge Fallback Mode Active",
-          summary: "Orrery compute instance unavailable. Edge pod generated baseline rule set.",
+          summary: "Remote audit service unavailable. Edge pod generated baseline rule set.",
         },
       ],
       summary: {

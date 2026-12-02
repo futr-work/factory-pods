@@ -1,5 +1,5 @@
 import { TaskRecord, HandlerContext, TaskHandler } from "./types.js";
-import { OrreryConnector } from "./orrery-connector.js";
+import { AuditServiceConnector } from "./audit-service-connector.js";
 
 /**
  * ============================================================================
@@ -12,7 +12,7 @@ import { OrreryConnector } from "./orrery-connector.js";
  *  1. 2026 AI Search Engine & Web Crawler Governance (robots.txt generation)
  *  2. Schema.org JSON-LD Structured Data Generation
  *  3. On-Page Metadata & OpenGraph Optimization
- *  4. Orrery Pod Connector (Deep 16-check crawler & citation classifier)
+ *  4. Audit Service Connector (Deep 16-check crawler & citation classifier)
  *  5. Complete Automated Site Fix Packs (e.g. Example Clinic)
  *  6. Instant IndexNow protocol submission (Bing, Yandex, Seznam)
  *  7. Live Google SERP query & competitive rank analysis (Serper API)
@@ -105,10 +105,10 @@ export class AuthoritySeoPodHandler implements TaskHandler {
       default: {
         const targetUrl = spec.url || (spec.domain ? `https://${spec.domain}/` : undefined);
         if (targetUrl) {
-          const connector = new OrreryConnector({
-            orreryUrl: podConfig.orreryUrl,
+          const connector = new AuditServiceConnector({
+            auditServiceUrl: podConfig.auditServiceUrl,
             FACTORY_HUB_TOKEN: podConfig.hubToken,
-            ORRERY: context.orreryBinding || (podConfig as any).ORRERY || (podConfig as any).orreryBinding,
+            AUDIT_SERVICE: context.auditServiceBinding || (podConfig as any).AUDIT_SERVICE || (podConfig as any).auditServiceBinding,
           });
           const audit = await connector.auditDomain(targetUrl, { sampleCap: spec.sampleCap || 10 });
           let domain = "target.domain";

@@ -2,7 +2,7 @@
  * Cloudflare Workers Model Context Protocol (MCP) Server
  *
  * Implements standard JSON-RPC 2.0 MCP interface (2024-11-05 / 2026-07-28)
- * for AI coding agents (Antigravity, Claude, Codex, OpenMaus, Hermes)
+ * for AI coding agents (Antigravity, Claude, Codex, Hermes)
  * and Cloudflare Workers micro-agents.
  */
 

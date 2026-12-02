@@ -232,7 +232,7 @@ A wrong or missing token is `401 {"error":"unauthorized"}`. That is also the ans
 
 | Header | Meaning |
 |--------|---------|
-| `X-Governor-Caller` | Who pays: `agent-<id>`, `team:<name>`, anything up to 200 chars. Usage is recorded under it (`llm_usage_events.pod_id`), and its policy and budget apply. Falls back to `podId`, then `openbot`. |
+| `X-Governor-Caller` | Who pays: `agent-<id>`, `team:<name>`, anything up to 200 chars. Usage is recorded under it (`llm_usage_events.pod_id`), and its policy and budget apply. Falls back to `podId`, then `agent-client`. |
 | `X-Governor-Category` | Ranking category (`general_reasoning`, `coding`, `deep_audit`, `fast_classification`). Also accepted as the body field `category` or as `model: "auto:<category>"`. |
 
 **Routing policy.** Only qualified models are candidates: measured by probes, approved by an admin if paid, and

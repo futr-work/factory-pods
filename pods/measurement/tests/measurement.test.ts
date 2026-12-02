@@ -1272,7 +1272,7 @@ describe("Measurement Pod — Typed 4-Family Vertical Slice, Isolation, MCP v2 +
       const sha2 = await sha256Hex("ev-2");
       const mkEv = (id: string, sha: string) => ({
         evidenceId: id,
-        uriPointer: `evidence://orrery/${sha}`,
+        uriPointer: `evidence://audit-service/${sha}`,
         sha256: sha,
         byteSize: 12,
         mediaType: "application/json",
@@ -1280,7 +1280,7 @@ describe("Measurement Pod — Typed 4-Family Vertical Slice, Isolation, MCP v2 +
         retentionClass: "90d",
         collectedAt: "2026-11-20T00:00:00Z",
         sourceAsOf: "2026-11-19T00:00:00Z",
-        adapterName: "orrery",
+        adapterName: "audit-service",
         adapterVersion: "1.0.0",
       });
 

@@ -16,8 +16,8 @@
   "ai": {
     "binding": "AI"
   },
-  // Optional: bind a hub worker as FACTORY_HUB and an Orrery worker as ORRERY via "services",
-  // and set INDEXNOW_KEY / FACTORY_HUB_URL / ORRERY_URL in "vars". The pod runs without them.
+  // Optional: bind a hub worker as FACTORY_HUB and an audit service worker as AUDIT_SERVICE via "services",
+  // and set INDEXNOW_KEY / FACTORY_HUB_URL / AUDIT_SERVICE_URL in "vars". The pod runs without them.
   // Keep deployment-specific ids and URLs out of this public template.
   "vars": {
     "POD_ID": "authority-seo-pod",
@@ -25,7 +25,7 @@
     "POD_ROLE": "seo",
     "POD_LOB": "authority-network",
     "FACTORY_HUB_URL": "",
-    "ORRERY_URL": ""
+    "AUDIT_SERVICE_URL": ""
   },
   "triggers": {
     "crons": [

@@ -6,7 +6,7 @@
 
 import { toPodStorage, PodStorage } from "@futr-work/pod-kernel/storage";
 import { activeHandler, AuthoritySeoPodHandler } from "./handler.js";
-import { OrreryConnector } from "./orrery-connector.js";
+import { AuditServiceConnector } from "./audit-service-connector.js";
 import { PodConfig } from "./types.js";
 
 export const MCP_V2_PROTOCOL_VERSION = "2026-07-28";
@@ -33,7 +33,7 @@ export interface JsonRpcResponse {
 const MCP_TOOLS = [
   {
     name: "audit_site",
-    description: "Execute a technical SEO & AEO audit on a target URL using Orrery's 16-check crawler and citation gap classifier.",
+    description: "Execute a technical SEO & AEO audit on a target URL using the audit service's 16-check crawler and citation gap classifier.",
     inputSchema: {
       type: "object",
       properties: {
@@ -329,7 +329,7 @@ async function processSingleRpc(
     const toolName = params.name;
     const args = params.arguments || {};
     const handler = activeHandler as AuthoritySeoPodHandler;
-    const orrery = new OrreryConnector(env as any);
+    const auditService = new AuditServiceConnector(env);
 
     try {
       let resultData: any;
@@ -338,7 +338,7 @@ async function processSingleRpc(
         case "audit_site": {
           const url = args.url;
           if (!url) throw new Error("url argument is required");
-          resultData = await orrery.auditDomain(url, { sampleCap: args.maxPages ?? 10 });
+          resultData = await auditService.auditDomain(url, { sampleCap: args.maxPages ?? 10 });
           break;
         }
 

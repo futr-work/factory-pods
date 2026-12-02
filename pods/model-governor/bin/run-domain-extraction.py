@@ -34,12 +34,12 @@ RUN_RUBRIC = {
     "id": "domain-scout-frozen-extraction/v1",
     "baseRubricSha256": sha(canonical(COLLECTOR["RUBRIC"])),
     "csvContract": {"exact_csv_header": CSV_HEADER, "lowercase_domains": True,
-                    "park_primary_for_overlap": True, "exact_listing_url_evidence": True, "verbatim_primary_close": True},
+                    "source_a_primary_for_overlap": True, "exact_listing_url_evidence": True, "verbatim_primary_close": True},
     "completion": "Governor stop or verified one-turn native success without a negative reported stop reason.",
 }
 INSTRUCTIONS = """Domain Scout public inventory extraction. Merge the two frozen auction snapshots into one CSV, using only the supplied source rows as data. Output a valid CSV only, without Markdown, prose or tooling, with this exact header:
 domain,listing_url,source,evidence,close_time_as_displayed
-Use one row per distinct case-insensitive domain and lowercase the domain. Include the full source union, without duplicates or extras. Use source labels 'Park.io', 'Dynadot page 1', or 'Park.io + Dynadot' according to membership. Use a verbatim captured primary listing URL and its verbatim close/time-left string. For overlapping domains prefer the Park.io primary. Keep ALL captured listing URLs for each domain in the evidence field, separated by ' | ' if there are two. Quote CSV fields containing commas. Preserve the exact URLs, time strings and domains; do not rank, price, enrich or make contact. Traversing the inputs in original order is fine.
+Use one row per distinct case-insensitive domain and lowercase the domain. Include the full source union, without duplicates or extras. Use source labels 'Source A', 'Source B page 1', or 'Source A + Source B' according to membership. Use a verbatim captured primary listing URL and its verbatim close/time-left string. For overlapping domains prefer the Source A primary. Keep ALL captured listing URLs for each domain in the evidence field, separated by ' | ' if there are two. Quote CSV fields containing commas. Preserve the exact URLs, time strings and domains; do not rank, price, enrich or make contact. Traversing the inputs in original order is fine.
 """
 
 
@@ -140,11 +140,11 @@ def freeze(args):
     if not_before is not None:
         require(recover_on, "quota reset requires an authorized OAuth recovery")
         not_before = timestamp(not_before).astimezone(timezone.utc).isoformat()
-    park, dyn = read_file(args.park), read_file(args.dynadot)
-    inventory, rows, _ = COLLECTOR["source_inventory"](park, dyn)
+    source_a, source_b = read_file(args.source_a), read_file(args.source_b)
+    inventory, rows, _ = COLLECTOR["source_inventory"](source_a, source_b)
     inputs = {}
-    for label, raw, last in (("Park.io", park, "close_time_as_displayed"),
-                             ("Dynadot page 1", dyn, "time_left_as_displayed")):
+    for label, raw, last in (("Source A", source_a, "close_time_as_displayed"),
+                             ("Source B page 1", source_b, "time_left_as_displayed")):
         fields = ("domain", "listing_url", last)
         inputs[label] = [{k: row[k] for k in fields} for row in COLLECTOR["csv_records"](raw, fields)]
     brief = (INSTRUCTIONS + "\n" + json.dumps(inputs, ensure_ascii=False, separators=(",", ":"))).encode()
@@ -152,20 +152,20 @@ def freeze(args):
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
     sources = args.out / "sources"
     sources.mkdir(mode=0o700)
-    (sources / "park.csv").write_bytes(park)
-    (sources / "dynadot.csv").write_bytes(dyn)
+    (sources / "source-a.csv").write_bytes(source_a)
+    (sources / "source-b.csv").write_bytes(source_b)
     (args.out / "brief.txt").write_bytes(brief)
     facts = {"runId": uuid.uuid4().hex, "taskRef": args.task_ref, "taskClass": "data-extraction",
              "requestedRoute": args.model, "caller": args.caller, "freeOnly": True,
              "maxGenerationAttempts": 2 if recover_on else 1, "authorizedRecovery": recover_on,
              "upstreamTimeoutMs": timeout_ms or DEFAULT_UPSTREAM_TIMEOUT_MS, "explicitTimeoutOverride": timeout_ms is not None,
-             "briefSha256": sha(brief), "sourceSha256": {"park.csv": sha(park), "dynadot.csv": sha(dyn)},
+             "briefSha256": sha(brief), "sourceSha256": {"source-a.csv": sha(source_a), "source-b.csv": sha(source_b)},
              "sourceRows": rows, "sourceUnionDomains": len(inventory), "rubric": RUN_RUBRIC, "baseRubric": COLLECTOR["RUBRIC"],
              "rubricSha256": sha(canonical(RUN_RUBRIC))}
     if not_before:
         facts["oauthNotBefore"] = not_before
     save(args.out / "frozen.json", facts)
-    return park, dyn, brief, facts
+    return source_a, source_b, brief, facts
 
 
 def sse_events(stream):
@@ -396,11 +396,11 @@ def policy(governor, args):
     return matches[0]
 
 
-def contract_checks(park, dyn, artifact):
-    inventory, _, _ = COLLECTOR["source_inventory"](park, dyn)
+def contract_checks(source_a, source_b, artifact):
+    inventory, _, _ = COLLECTOR["source_inventory"](source_a, source_b)
     reader = csv.DictReader(artifact.decode("utf-8-sig").splitlines(keepends=True), strict=True)
     checks = {"exact_csv_header": reader.fieldnames == CSV_HEADER, "lowercase_domains": True,
-              "park_primary_for_overlap": True, "exact_listing_url_evidence": True, "verbatim_primary_close": True}
+              "source_a_primary_for_overlap": True, "exact_listing_url_evidence": True, "verbatim_primary_close": True}
     for row in reader:
         domain = row["domain"].strip().lower()
         checks["lowercase_domains"] &= row["domain"] == domain
@@ -409,15 +409,15 @@ def contract_checks(park, dyn, artifact):
         urls = {url for url, _ in sources.values()}
         checks["exact_listing_url_evidence"] &= set(evidence) == urls and len(evidence) == len(urls)
         checks["verbatim_primary_close"] &= (row["listing_url"], row["close_time_as_displayed"]) in sources.values()
-        if set(sources) == {"park", "dynadot"}:
-            checks["park_primary_for_overlap"] &= row["listing_url"] == sources["park"][0]
+        if set(sources) == {"a", "b"}:
+            checks["source_a_primary_for_overlap"] &= row["listing_url"] == sources["a"][0]
     return checks
 
 
-def measure(park, dyn, brief, artifact, frozen, step, folder):
+def measure(source_a, source_b, brief, artifact, frozen, step, folder):
     try:
-        _, receipt = COLLECTOR["collect"](park, dyn, artifact, brief, step["taskRef"])
-        receipt["passed"].update(contract_checks(park, dyn, artifact))
+        _, receipt = COLLECTOR["collect"](source_a, source_b, artifact, brief, step["taskRef"])
+        receipt["passed"].update(contract_checks(source_a, source_b, artifact))
     except (ValueError, csv.Error) as err:
         # An empty/malformed file establishes parse failure; row-level results are unknown.
         receipt = {"artifactSha256": sha(artifact), "parseError": str(err), "passed": {"csv_parse": False}}
@@ -501,7 +501,7 @@ FAILURES = (OSError, ValueError, KeyError, TypeError, AttributeError, csv.Error,
 
 def run(args, governor, native=invoke_native):
     started, tic = stamp(), time.monotonic()
-    park, dyn, brief, frozen = freeze(args)
+    source_a, source_b, brief, frozen = freeze(args)
     base = {"taskRef": args.task_ref, "runId": frozen["runId"], "briefSha256": sha(brief)}
     tid = "domain-extract:" + frozen["runId"]
     batch = []
@@ -531,7 +531,7 @@ def run(args, governor, native=invoke_native):
             require(not artifact.decode().strip(), "timeout has partial visible artifact")
             first["quality"] = {"status": "ungraded_no_deliverable", "expectedDomains": frozen["sourceUnionDomains"]}
         else:
-            event = measure(park, dyn, brief, artifact, frozen, first, folder)
+            event = measure(source_a, source_b, brief, artifact, frozen, first, folder)
     except FAILURES as err:
         first["error"] = error_info(err)
         if first.pop("trigger", None) and "usage" in first:
@@ -544,10 +544,10 @@ def run(args, governor, native=invoke_native):
     save(prior, first)
     if event:
         batch.append(link(event, first, args.model))
-    return finish(args.out, park, dyn, brief, frozen, first, batch, started, tic, native)
+    return finish(args.out, source_a, source_b, brief, frozen, first, batch, started, tic, native)
 
 
-def finish(out, park, dyn, brief, frozen, first, batch, started, tic, native):
+def finish(out, source_a, source_b, brief, frozen, first, batch, started, tic, native):
     base = {k: first[k] for k in ("taskRef", "runId", "briefSha256")}
     tid = "domain-extract:" + frozen["runId"]
     prior = out / "attempt-1/step.json"
@@ -569,7 +569,7 @@ def finish(out, park, dyn, brief, frozen, first, batch, started, tic, native):
             second.update(reportedModel=n["providerReportedModel"], generationId=n["responseId"], usage=n["usage"],
                           generationInvocations=1, nativeReceiptSha256=digest, finishReason=n["stopReason"], nativeTurnCompleted=True,
                           artifactBytes=len(artifact), artifactSha256=sha(artifact), inferenceSeconds=n["elapsedSeconds"])
-            event = measure(park, dyn, brief, artifact, frozen, second, folder)
+            event = measure(source_a, source_b, brief, artifact, frozen, second, folder)
         except FAILURES as err:
             second["error"] = error_info(err)
             # A failed invocation can have consumed quota. Absence of an authenticated result leaves tokens unknown.
@@ -641,13 +641,13 @@ def resume(out, native=invoke_native):
                 and frozen["rubric"] == RUN_RUBRIC and frozen["rubricSha256"] == sha(canonical(RUN_RUBRIC)), "deferred run lineage changed")
         if timestamp(frozen["oauthNotBefore"]) > datetime.now(timezone.utc):
             return report
-        park, dyn = (read_file(out / "sources" / k) for k in ("park.csv", "dynadot.csv"))
+        source_a, source_b = (read_file(out / "sources" / k) for k in ("source-a.csv", "source-b.csv"))
         brief = read_file(out / "brief.txt")
-        require(frozen["sourceSha256"] == {"park.csv": sha(park), "dynadot.csv": sha(dyn)}
+        require(frozen["sourceSha256"] == {"source-a.csv": sha(source_a), "source-b.csv": sha(source_b)}
                 and frozen["briefSha256"] == sha(brief), "deferred run input changed")
         batch = json.loads(read_file(out / "batch.json"))
         tic = time.monotonic() - (datetime.now(timezone.utc) - timestamp(report["startedAt"])).total_seconds()
-        return finish(out, park, dyn, brief, frozen, first, batch, report["startedAt"], tic, native)
+        return finish(out, source_a, source_b, brief, frozen, first, batch, report["startedAt"], tic, native)
 
 
 def main():
@@ -663,7 +663,7 @@ def main():
         print(json.dumps({k: report.get(k) for k in ("runId", "accepted", "nativeGenerationInvocations", "recoveryStatus")}))
         return 0 if report["accepted"] else 1
     parser.add_argument("--oauth-not-before", help="earliest OAuth retry (ISO 8601 offset timestamp) from a known provider quota reset; resume the saved run using --resume-oauth RUN")
-    for name in ("park", "dynadot", "out", "admin-token-file", "client-token-file"):
+    for name in ("source-a", "source-b", "out", "admin-token-file", "client-token-file"):
         parser.add_argument("--" + name, type=Path, required=True)
     for name in ("origin", "task-ref", "caller"):
         parser.add_argument("--" + name, required=True)
