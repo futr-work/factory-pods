@@ -63,7 +63,7 @@ function createTestDb(): { db: SqliteFileStorage; cleanup: () => void } {
   };
 }
 
-async function createTestEnv(db: SqliteFileStorage): Promise<{
+async function createTestEnv(db: Env["DB"]): Promise<{
   env: Env;
   hubToken: string;
   alphaAdminToken: string;
@@ -446,6 +446,56 @@ test("AccountsService enforces zero-secret storage across all fields, strict dri
   }
 });
 
+test("HTTP authorization rejects requests before any D1 call", async (t) => {
+  const unexpected = t.mock.fn(() => { throw new Error("Unexpected D1 call"); });
+  const { env, hubToken, alphaReadOnlyToken, alphaAssetScopedToken } = await createTestEnv({
+    prepare: unexpected, batch: unexpected, exec: unexpected,
+  });
+  const call = (path: string, method: string, token?: string, body?: string) =>
+    worker.fetch(new Request(`https://accounts.example.test${path}`, {
+      method, body, headers: token ? { Authorization: `Bearer ${token}` } : {},
+    }), env);
+
+  for (const token of [undefined, makeSynthetic("unconfigured")]) {
+    for (const [method, path] of [
+      ["GET", "/"], ["GET", "/ui?tenantId=tenant-alpha"], ["POST", "/mcp"],
+      ["GET", "/api/accounts/audit?tenantId=tenant-alpha"], ["POST", "/api/accounts/oauth/start"],
+      ["GET", "/api/accounts/oauth/callback"], ["POST", "/api/tasks"], ["GET", "/unknown"],
+    ]) {
+      const response = await call(path, method, token, method === "POST" ? "invalid json" : undefined);
+      assert.equal(response.status, 401, `${method} ${path}`);
+    }
+  }
+  assert.equal((await call("/ui?tenantId=tenant-alpha", "GET", hubToken)).status, 401);
+  assert.equal((await call("/ui?tenantId=tenant-alpha", "GET", alphaAssetScopedToken)).status, 403);
+  assert.equal((await call("/ui?tenantId=tenant-beta", "GET", alphaReadOnlyToken)).status, 403);
+  assert.equal((await call("/api/accounts/oauth/sessions?tenantId=tenant-beta", "GET", alphaReadOnlyToken)).status, 403);
+  const tool = await call("/mcp", "POST", alphaReadOnlyToken, JSON.stringify({
+    jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "acc_oauth_status", arguments: { tenantId: "tenant-beta" } },
+  }));
+  assert.match(await tool.text(), /Forbidden/);
+  assert.equal((await call("/api/accounts/assets", "OPTIONS")).status, 204);
+  assert.equal((await call("/health", "GET")).status, 200);
+  assert.equal(unexpected.mock.callCount(), 0);
+});
+
+test("authorized OAuth access initializes the session table on a legacy database", async () => {
+  const { db, cleanup } = createTestDb();
+  try {
+    db.exec("DROP TABLE acc_oauth_sessions");
+    const { env, alphaReadOnlyToken } = await createTestEnv(db);
+    const response = await worker.fetch(new Request(
+      "https://accounts.example.test/api/accounts/oauth/sessions?tenantId=tenant-alpha",
+      { headers: { Authorization: `Bearer ${alphaReadOnlyToken}` } },
+    ), env);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { tenantId: "tenant-alpha", sessions: [] });
+  } finally {
+    cleanup();
+  }
+});
+
 test("HTTP Worker enforces scoped auth on /api/tasks, rejects raw credentials in HTTP/MCP tasks, redacts 400 errors, executes Code Mode, and escapes rendered cockpit XSS", async () => {
   const { db, cleanup } = createTestDb();
   try {
@@ -800,9 +850,27 @@ test("HTTP Worker enforces scoped auth on /api/tasks, rejects raw credentials in
       ).status,
       201
     );
-    const uiRes = await call("/", { token: hubToken });
+    const betaEvent = "private-beta-audit-event";
+    await new AccountsService(db).upsertPrincipal({
+      tenantId: "tenant-beta", principalId: betaEvent, kind: "human", displayName: "Beta",
+    }, "beta-admin");
+    const overview = await call("/", { token: hubToken });
+    assert.equal(overview.status, 200);
+    const overviewHtml = await overview.text();
+    assert.match(overviewHtml, /Mesh Tasks/);
+    assert.doesNotMatch(overviewHtml, /Recent Audit Events|private-beta-audit-event|onerror=alert/);
+
+    const betaView = await call("/?tenantId=tenant-beta", { token: betaAdminToken });
+    assert.equal(betaView.status, 200);
+    const betaHtml = await betaView.text();
+    assert.ok(betaHtml.includes(betaEvent));
+    assert.ok(!betaHtml.includes("tenant-alpha"));
+
+    const uiRes = await call("/ui?tenantId=tenant-alpha", { token: alphaReadOnlyToken });
     assert.equal(uiRes.status, 200);
     const html = await uiRes.text();
+    assert.ok(!html.includes(betaEvent));
+    assert.ok(!html.includes("Mesh Tasks"));
     assert.ok(!html.includes("<img src=x onerror=alert(1)>"), "Rendered cockpit HTML must escape hostile entity_id");
     assert.ok(html.includes("&lt;img src=x onerror=alert(1)&gt;"), "Escaped entity_id should appear in rendered audit table");
   } finally {
@@ -1404,7 +1472,7 @@ test("M2 interactive OAuth2 PKCE connect flow: tenant-scoped broker vault write,
     assert.equal(cancelRes.status, 200);
     assert.equal(((await cancelRes.json()) as any).status, "cancelled");
 
-    const cbRes = await call("/api/accounts/oauth/callback?code=ephemeral_code&state=ephemeral_state");
+    const cbRes = await call("/api/accounts/oauth/callback?code=ephemeral_code&state=ephemeral_state", { token: adminToken });
     assert.equal(cbRes.status, 200);
     assert.equal(cbRes.headers.get("Referrer-Policy"), "no-referrer");
     assert.equal(cbRes.headers.get("Cache-Control"), "no-store");

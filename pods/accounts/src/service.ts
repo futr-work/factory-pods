@@ -349,8 +349,20 @@ function mapOAuthSession(row: any, now = Date.now()): OAuthSessionRecord {
   };
 }
 
+function mapAuditEvent(r: any): AuditEventRecord {
+  return {
+    eventSeq: Number(r.event_seq),
+    tenantId: String(r.tenant_id),
+    entityType: String(r.entity_type),
+    entityId: String(r.entity_id),
+    action: String(r.action),
+    actorId: String(r.actor_id),
+    summary: String(r.summary),
+    createdAt: Number(r.created_at),
+  };
+}
+
 export async function ensureAccountsSchemaReady(db: PodStorage): Promise<void> {
-  await db.prepare("SELECT 1 FROM acc_vault_backends LIMIT 1").first().catch(() => null);
   await db
     .prepare(
       `CREATE TABLE IF NOT EXISTS acc_oauth_sessions (
@@ -776,6 +788,7 @@ export class AccountsService {
     now = Date.now()
   ): Promise<ConnectionRecord> {
     const tenantId = requireSafeId(input.tenantId, "tenantId");
+    await ensureAccountsSchemaReady(this.db);
     const connectionId = requireSafeId(input.connectionId, "connectionId");
     const vaultBackendId = requireSafeId(input.vaultBackendId, "vaultBackendId");
 
@@ -1640,16 +1653,15 @@ export class AccountsService {
       .prepare("SELECT * FROM acc_audit_events WHERE tenant_id = ? AND event_seq > ? ORDER BY event_seq ASC LIMIT ?")
       .bind(tenantId, safeSince, safeLimit)
       .all<any>();
-    return (res.results || []).map((r) => ({
-      eventSeq: Number(r.event_seq),
-      tenantId: String(r.tenant_id),
-      entityType: String(r.entity_type),
-      entityId: String(r.entity_id),
-      action: String(r.action),
-      actorId: String(r.actor_id),
-      summary: String(r.summary),
-      createdAt: Number(r.created_at),
-    }));
+    return (res.results || []).map(mapAuditEvent);
+  }
+
+  public async recentAuditEvents(tenantId: string): Promise<AuditEventRecord[]> {
+    const res = await this.db
+      .prepare("SELECT * FROM acc_audit_events WHERE tenant_id = ? ORDER BY event_seq DESC LIMIT 20")
+      .bind(tenantId)
+      .all<any>();
+    return (res.results || []).map(mapAuditEvent);
   }
 
   public async getCockpitCounts(): Promise<{
@@ -1659,7 +1671,6 @@ export class AccountsService {
     connectionCount: number;
     assetCount: number;
     bindingCount: number;
-    recentAudit: AuditEventRecord[];
   }> {
     const countOf = async (table: string) => {
       const row = await this.db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).first<any>();
@@ -1673,20 +1684,7 @@ export class AccountsService {
       countOf("acc_assets"),
       countOf("acc_asset_bindings"),
     ]);
-    const recentRes = await this.db
-      .prepare("SELECT * FROM acc_audit_events ORDER BY event_seq DESC LIMIT 20")
-      .all<any>();
-    const recentAudit = (recentRes.results || []).map((r) => ({
-      eventSeq: Number(r.event_seq),
-      tenantId: String(r.tenant_id),
-      entityType: String(r.entity_type),
-      entityId: String(r.entity_id),
-      action: String(r.action),
-      actorId: String(r.actor_id),
-      summary: String(r.summary),
-      createdAt: Number(r.created_at),
-    }));
-    return { vaultBackendCount, principalCount, accountCount, connectionCount, assetCount, bindingCount, recentAudit };
+    return { vaultBackendCount, principalCount, accountCount, connectionCount, assetCount, bindingCount };
   }
 
   public listOAuthProviderTemplates(): OAuthProviderTemplate[] {
@@ -1753,6 +1751,7 @@ export class AccountsService {
       throw new ValidationError(err?.message || "OAuth start payload contains forbidden secret material");
     }
     const tenantId = requireSafeId(input.tenantId, "tenantId");
+    await ensureAccountsSchemaReady(this.db);
     const connectionId = requireSafeId(input.connectionId, "connectionId");
     const clientId = requireNonEmptyText(input.clientId, "clientId", 256);
 
@@ -2040,6 +2039,7 @@ export class AccountsService {
     now = Date.now()
   ): Promise<OAuthSessionRecord[]> {
     const tenantId = requireSafeId(tenantIdRaw, "tenantId");
+    await ensureAccountsSchemaReady(this.db);
     if (connectionIdFilter) {
       const connectionId = requireSafeId(connectionIdFilter, "connectionId");
       const res = await this.db
@@ -2064,6 +2064,7 @@ export class AccountsService {
     now = Date.now()
   ): Promise<OAuthSessionRecord> {
     const tenantId = requireSafeId(tenantIdRaw, "tenantId");
+    await ensureAccountsSchemaReady(this.db);
     const sessionId = requireSafeId(sessionIdRaw, "sessionId");
     const existing = await this.db
       .prepare("SELECT * FROM acc_oauth_sessions WHERE tenant_id = ? AND session_id = ?")
@@ -2120,6 +2121,7 @@ export class AccountsService {
     }
     const now = opts.now ?? Date.now();
     const tenantId = requireSafeId(input.tenantId, "tenantId");
+    await ensureAccountsSchemaReady(this.db);
     const sessionId = requireSafeId(input.sessionId, "sessionId");
     const state = typeof input.state === "string" ? input.state.trim() : "";
     const codeVerifier = typeof input.codeVerifier === "string" ? input.codeVerifier.trim() : "";

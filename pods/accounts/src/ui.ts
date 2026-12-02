@@ -1,4 +1,4 @@
-import type { AuditEventRecord, PodConfig, TaskRecord } from "./types.js";
+import type { AuditEventRecord, PodConfig } from "./types.js";
 
 function escapeHtml(val: unknown): string {
   return String(val ?? "")
@@ -11,20 +11,19 @@ function escapeHtml(val: unknown): string {
 
 export function renderPodUiHtml(
   config: PodConfig,
-  snapshot: {
+  overview: {
     vaultBackendCount: number;
     principalCount: number;
     accountCount: number;
     connectionCount: number;
     assetCount: number;
     bindingCount: number;
-    recentAudit: AuditEventRecord[];
-  },
-  tasks: TaskRecord[],
-  lastHb: any
+    taskCount: number;
+    heartbeat: string;
+  } | null,
+  recentAudit?: AuditEventRecord[]
 ): string {
-  const auditRows = snapshot.recentAudit
-    .map(
+  const auditRows = recentAudit?.map(
       (ev) => `
       <tr>
         <td><code>#${escapeHtml(ev.eventSeq)}</code></td>
@@ -63,25 +62,25 @@ export function renderPodUiHtml(
   <h1>${escapeHtml(config.name)}</h1>
   <div class="meta">
     Pod: <code>${escapeHtml(config.id)}</code> · Role: <code>${escapeHtml(config.role)}</code> ·
-    Vault-Agnostic Zero-Secret Registry · MCP: <code>2026-07-28 + Code Mode</code> ·
-    Heartbeat: <code>${escapeHtml(lastHb?.status || "healthy")}</code>
+    Vault-Agnostic Zero-Secret Registry · MCP: <code>2026-07-28 + Code Mode</code>
+    ${overview ? `· Heartbeat: <code>${escapeHtml(overview.heartbeat)}</code>` : ""}
   </div>
 
-  <div class="grid">
-    <div class="card"><div class="label">Vault Backends</div><div class="value">${snapshot.vaultBackendCount}</div></div>
-    <div class="card"><div class="label">Principals</div><div class="value">${snapshot.principalCount}</div></div>
-    <div class="card"><div class="label">Accounts</div><div class="value">${snapshot.accountCount}</div></div>
-    <div class="card"><div class="label">Connections</div><div class="value">${snapshot.connectionCount}</div></div>
-    <div class="card"><div class="label">Assets</div><div class="value">${snapshot.assetCount}</div></div>
-    <div class="card"><div class="label">Bindings</div><div class="value">${snapshot.bindingCount}</div></div>
-    <div class="card"><div class="label">Mesh Tasks</div><div class="value">${tasks.length}</div></div>
-  </div>
+  ${overview ? `<div class="grid">
+    <div class="card"><div class="label">Vault Backends</div><div class="value">${overview.vaultBackendCount}</div></div>
+    <div class="card"><div class="label">Principals</div><div class="value">${overview.principalCount}</div></div>
+    <div class="card"><div class="label">Accounts</div><div class="value">${overview.accountCount}</div></div>
+    <div class="card"><div class="label">Connections</div><div class="value">${overview.connectionCount}</div></div>
+    <div class="card"><div class="label">Assets</div><div class="value">${overview.assetCount}</div></div>
+    <div class="card"><div class="label">Bindings</div><div class="value">${overview.bindingCount}</div></div>
+    <div class="card"><div class="label">Mesh Tasks</div><div class="value">${overview.taskCount}</div></div>
+  </div>` : ""}
 
-  <h2>Recent Audit Events (Zero-Secret Control Plane)</h2>
+  ${recentAudit ? `<h2>Recent Audit Events (Zero-Secret Control Plane)</h2>
   <table>
     <thead><tr><th>Seq</th><th>Tenant</th><th>Entity</th><th>ID</th><th>Action</th><th>Summary</th></tr></thead>
     <tbody>${auditRows || '<tr><td colspan="6">No audit events recorded yet.</td></tr>'}</tbody>
-  </table>
+  </table>` : ""}
 </body>
 </html>`;
 }

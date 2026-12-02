@@ -13,7 +13,6 @@ import { createAccountsMcpHandler } from "./mcp.js";
 import {
   AccountsService,
   ConflictError,
-  ensureAccountsSchemaReady,
   ForbiddenError,
   NotFoundError,
   ValidationError,
@@ -30,7 +29,7 @@ import {
   VaultAdapterRegistry,
   type FetchLike,
 } from "./vault/adapters.js";
-import type { AssetKind, TaskRecord } from "./types.js";
+import type { AssetKind } from "./types.js";
 
 export interface Env {
   DB: D1Database | D1DatabaseLike | PodStorage;
@@ -274,13 +273,10 @@ async function parseJsonBody(request: Request): Promise<Record<string, any>> {
  * Authorize account registry domain routes strictly via scoped caller credentials & server-side grants.
  * A shared FACTORY_HUB_TOKEN alone NEVER grants tenant data access (fails closed).
  */
-async function resolveAndAuthorize(
-  request: Request,
-  env: Env,
+function authorize(
+  caller: ResolvedCaller | null,
   req: { tenantId: string; resourceId?: string; action: string }
-): Promise<{ caller: ResolvedCaller; denied: null } | { caller: null; denied: Response }> {
-  const configured = parseScopedCallerGrants(env.SCOPED_CALLER_GRANTS);
-  const caller = await resolveScopedCaller(request, configured);
+): { caller: ResolvedCaller; denied: null } | { caller: null; denied: Response } {
   const denied = authorizeScopedCaller(caller, req, "accounts-pod");
   if (denied) return { caller: null, denied };
   return { caller: caller!, denied: null };
@@ -311,44 +307,37 @@ export default {
       });
     }
 
-    const storage = toPodStorage(env.DB);
-    await ensureAccountsSchemaReady(storage);
-    const service = new AccountsService(storage);
+    const scoped = await resolveScopedCaller(request, parseScopedCallerGrants(env.SCOPED_CALLER_GRANTS));
+    const hubDenied = authGate(request, env, "accounts-pod");
+    if (!scoped && hubDenied) return hubDenied;
 
-    // 2. MCP v2 + Code Mode endpoint (enforces per-tool scoped caller grants internally)
+    // MCP enforces per-tool grants before accessing storage.
     if (url.pathname === "/mcp") {
-      const configured = parseScopedCallerGrants(env.SCOPED_CALLER_GRANTS);
-      const scoped = await resolveScopedCaller(request, configured);
-      if (!scoped) {
-        const hubDenied = authGate(request, env as any, "accounts-pod");
-        if (hubDenied) return hubDenied;
-      }
       const mcpHandler = createAccountsMcpHandler(env as any, config);
       return mcpHandler(request, env, ctx);
     }
 
-    // 3. Operator Cockpit UI (protected by FACTORY_HUB_TOKEN)
+    const storage = toPodStorage(env.DB);
+    const service = new AccountsService(storage);
+
     if (method === "GET" && (url.pathname === "/" || url.pathname === "/ui")) {
-      const denied = authGate(request, env as any, "accounts-pod");
-      if (denied) return denied;
-      const [snapshot, tasksRes, hbRow] = await Promise.all([
-        service.getCockpitCounts(),
-        storage.prepare("SELECT * FROM tasks ORDER BY created_at DESC LIMIT 20").all<any>(),
-        storage.prepare("SELECT * FROM heartbeats ORDER BY id DESC LIMIT 1").first<any>(),
-      ]);
-      const tasks: TaskRecord[] = (tasksRes.results || []).map((r) => ({
-        taskId: String(r.task_id),
-        ownerId: String(r.owner_id || "hub"),
-        topic: String(r.topic),
-        source: String(r.source),
-        spec: JSON.parse(String(r.spec_json || "{}")),
-        status: String(r.status),
-        createdAt: Number(r.created_at),
-        updatedAt: Number(r.updated_at),
-      }));
-      return new Response(renderPodUiHtml(config, snapshot, tasks, hbRow), {
-        status: 200,
-        headers: { ...CORS_HEADERS, "Content-Type": "text/html; charset=utf-8" },
+      let html: string;
+      if (url.searchParams.has("tenantId")) {
+        const tenantId = (url.searchParams.get("tenantId") || "").trim();
+        const denied = authorizeScopedCaller(scoped, { tenantId, action: "read" }, "accounts-pod");
+        if (denied) return denied;
+        html = renderPodUiHtml(config, null, await service.recentAuditEvents(tenantId));
+      } else {
+        if (hubDenied) return hubDenied;
+        const [counts, tasks, heartbeat] = await Promise.all([
+          service.getCockpitCounts(),
+          storage.prepare("SELECT task_id FROM tasks ORDER BY created_at DESC LIMIT 20").all(),
+          storage.prepare("SELECT status FROM heartbeats ORDER BY id DESC LIMIT 1").first<{ status: string }>(),
+        ]);
+        html = renderPodUiHtml(config, { ...counts, taskCount: tasks.results.length, heartbeat: heartbeat?.status || "healthy" });
+      }
+      return new Response(html, {
+        headers: { ...CORS_HEADERS, "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
       });
     }
 
@@ -361,14 +350,14 @@ export default {
         if (url.pathname === "/api/accounts/vault-backends" && method === "POST") {
           const body = await parseJsonBody(request);
           const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
-          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "write" });
+          const auth = authorize(scoped, { tenantId, action: "write" });
           if (auth.denied) return auth.denied;
           const record = await service.upsertVaultBackend(body as any, auth.caller.callerId, now);
           return jsonResponse(record, 201);
         }
         if (url.pathname === "/api/accounts/vault-backends" && method === "GET") {
           const tenantId = (url.searchParams.get("tenantId") || "").trim();
-          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "read" });
+          const auth = authorize(scoped, { tenantId, action: "read" });
           if (auth.denied) return auth.denied;
           const items = await service.listVaultBackends(tenantId);
           return jsonResponse({ tenantId, items });
@@ -378,14 +367,14 @@ export default {
         if (url.pathname === "/api/accounts/principals" && method === "POST") {
           const body = await parseJsonBody(request);
           const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
-          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "write" });
+          const auth = authorize(scoped, { tenantId, action: "write" });
           if (auth.denied) return auth.denied;
           const record = await service.upsertPrincipal(body as any, auth.caller.callerId, now);
           return jsonResponse(record, 201);
         }
         if (url.pathname === "/api/accounts/principals" && method === "GET") {
           const tenantId = (url.searchParams.get("tenantId") || "").trim();
-          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "read" });
+          const auth = authorize(scoped, { tenantId, action: "read" });
           if (auth.denied) return auth.denied;
           const items = await service.listPrincipals(tenantId);
           return jsonResponse({ tenantId, items });
@@ -395,7 +384,7 @@ export default {
         if (url.pathname === "/api/accounts/provider-accounts" && method === "POST") {
           const body = await parseJsonBody(request);
           const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
-          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "write" });
+          const auth = authorize(scoped, { tenantId, action: "write" });
           if (auth.denied) return auth.denied;
           const record = await service.upsertProviderAccount(body as any, auth.caller.callerId, now);
           return jsonResponse(record, 201);
@@ -403,7 +392,7 @@ export default {
         if (url.pathname === "/api/accounts/provider-accounts" && method === "GET") {
           const tenantId = (url.searchParams.get("tenantId") || "").trim();
           const provider = (url.searchParams.get("provider") || "").trim() || undefined;
-          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "read" });
+          const auth = authorize(scoped, { tenantId, action: "read" });
           if (auth.denied) return auth.denied;
           const items = await service.listProviderAccounts(tenantId, provider);
           return jsonResponse({ tenantId, items });
@@ -413,7 +402,7 @@ export default {
         if (url.pathname === "/api/accounts/connections" && method === "POST") {
           const body = await parseJsonBody(request);
           const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
-          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "write" });
+          const auth = authorize(scoped, { tenantId, action: "write" });
           if (auth.denied) return auth.denied;
           const record = await service.upsertConnection(body as any, auth.caller.callerId, now);
           return jsonResponse(record, 201);
@@ -421,7 +410,7 @@ export default {
         if (url.pathname === "/api/accounts/connections" && method === "GET") {
           const tenantId = (url.searchParams.get("tenantId") || "").trim();
           const accountId = (url.searchParams.get("accountId") || "").trim() || undefined;
-          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "read" });
+          const auth = authorize(scoped, { tenantId, action: "read" });
           if (auth.denied) return auth.denied;
           const items = await service.listConnections(tenantId, accountId);
           return jsonResponse({ tenantId, items });
@@ -431,7 +420,7 @@ export default {
           const connectionId = decodeURIComponent(switchMatch[1]);
           const body = await parseJsonBody(request);
           const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
-          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "write" });
+          const auth = authorize(scoped, { tenantId, action: "write" });
           if (auth.denied) return auth.denied;
           const record = await service.switchConnectionVault({ ...(body as any), tenantId, connectionId }, auth.caller.callerId, now);
           return jsonResponse(record, 200);
@@ -442,7 +431,7 @@ export default {
           const body = await parseJsonBody(request);
           const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
           const assetId = typeof body.assetId === "string" ? body.assetId.trim() : undefined;
-          const auth = await resolveAndAuthorize(request, env, { tenantId, resourceId: assetId, action: "write" });
+          const auth = authorize(scoped, { tenantId, resourceId: assetId, action: "write" });
           if (auth.denied) return auth.denied;
           const record = await service.upsertAsset(body as any, auth.caller.callerId, now);
           return jsonResponse(record, 201);
@@ -450,7 +439,7 @@ export default {
         if (url.pathname === "/api/accounts/assets" && method === "GET") {
           const tenantId = (url.searchParams.get("tenantId") || "").trim();
           const assetKind = ((url.searchParams.get("assetKind") || "").trim() || undefined) as AssetKind | undefined;
-          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "read" });
+          const auth = authorize(scoped, { tenantId, action: "read" });
           if (auth.denied) return auth.denied;
           const items = await service.listAssets(tenantId, assetKind);
           return jsonResponse({ tenantId, items });
@@ -461,7 +450,7 @@ export default {
           const body = await parseJsonBody(request);
           const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
           const assetId = typeof body.assetId === "string" ? body.assetId.trim() : undefined;
-          const auth = await resolveAndAuthorize(request, env, { tenantId, resourceId: assetId, action: "write" });
+          const auth = authorize(scoped, { tenantId, resourceId: assetId, action: "write" });
           if (auth.denied) return auth.denied;
           const record = await service.upsertBinding(body as any, auth.caller.callerId, now);
           return jsonResponse(record, 201);
@@ -471,7 +460,7 @@ export default {
           const bindingId = decodeURIComponent(canonicalMatch[1]);
           const body = await parseJsonBody(request);
           const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
-          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "write" });
+          const auth = authorize(scoped, { tenantId, action: "write" });
           if (auth.denied) return auth.denied;
           const record = await service.setCanonicalBinding(tenantId, bindingId, auth.caller.callerId, now);
           return jsonResponse(record, 200);
@@ -481,7 +470,7 @@ export default {
         if (url.pathname === "/api/accounts/discover" && method === "POST") {
           const body = await parseJsonBody(request);
           const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
-          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "write" });
+          const auth = authorize(scoped, { tenantId, action: "write" });
           if (auth.denied) return auth.denied;
           const result = await service.ingestDiscovery(body as any, auth.caller.callerId, now);
           return jsonResponse(result, 200);
@@ -493,7 +482,7 @@ export default {
           const assetId = (url.searchParams.get("assetId") || "").trim();
           const expectedRaw = (url.searchParams.get("expectedProviders") || "").trim();
           const expectedProviders = expectedRaw ? expectedRaw.split(",").map((s) => s.trim()).filter(Boolean) : [];
-          const auth = await resolveAndAuthorize(request, env, { tenantId, resourceId: assetId || undefined, action: "read" });
+          const auth = authorize(scoped, { tenantId, resourceId: assetId || undefined, action: "read" });
           if (auth.denied) return auth.denied;
           const result = await service.whoOwns(tenantId, assetId, expectedProviders);
           return jsonResponse(result, 200);
@@ -504,7 +493,7 @@ export default {
           const assetKind = ((url.searchParams.get("assetKind") || "").trim() || undefined) as AssetKind | undefined;
           const provider = (url.searchParams.get("provider") || "").trim() || undefined;
           const brandGroup = (url.searchParams.get("brandGroup") || "").trim() || undefined;
-          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "read" });
+          const auth = authorize(scoped, { tenantId, action: "read" });
           if (auth.denied) return auth.denied;
           const result = await service.queryMatrix({ tenantId, assetKind, provider, brandGroup });
           return jsonResponse(result, 200);
@@ -517,7 +506,7 @@ export default {
           const expectedProviders = expectedRaw
             ? expectedRaw.split(",").map((s) => s.trim()).filter(Boolean)
             : ["gsc", "bing_webmaster"];
-          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "read" });
+          const auth = authorize(scoped, { tenantId, action: "read" });
           if (auth.denied) return auth.denied;
           const result = await service.queryOverlapsAndGaps(tenantId, expectedProviders, assetKind);
           return jsonResponse(result, 200);
@@ -527,7 +516,7 @@ export default {
           const tenantId = (url.searchParams.get("tenantId") || "").trim();
           const sinceSeq = Number.parseInt(url.searchParams.get("sinceSeq") || "0", 10) || 0;
           const limit = Number.parseInt(url.searchParams.get("limit") || "100", 10) || 100;
-          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "read" });
+          const auth = authorize(scoped, { tenantId, action: "read" });
           if (auth.denied) return auth.denied;
           const events = await service.queryAuditEvents(tenantId, sinceSeq, limit);
           return jsonResponse({ tenantId, events }, 200);
@@ -536,7 +525,7 @@ export default {
         // Interactive OAuth2 PKCE connect flow (zero-secret D1 control plane)
         if (url.pathname === "/api/accounts/oauth/providers" && method === "GET") {
           const tenantId = (url.searchParams.get("tenantId") || "").trim();
-          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "read" });
+          const auth = authorize(scoped, { tenantId, action: "read" });
           if (auth.denied) return auth.denied;
           return jsonResponse({ tenantId, providers: service.listOAuthProviderTemplates() }, 200);
         }
@@ -544,7 +533,7 @@ export default {
         if (url.pathname === "/api/accounts/oauth/sessions" && method === "GET") {
           const tenantId = (url.searchParams.get("tenantId") || "").trim();
           const connectionId = (url.searchParams.get("connectionId") || "").trim() || undefined;
-          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "read" });
+          const auth = authorize(scoped, { tenantId, action: "read" });
           if (auth.denied) return auth.denied;
           const sessions = await service.listOAuthSessions(tenantId, connectionId, now);
           return jsonResponse({ tenantId, sessions }, 200);
@@ -553,7 +542,7 @@ export default {
         if (url.pathname === "/api/accounts/oauth/start" && method === "POST") {
           const body = await parseJsonBody(request);
           const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
-          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "write" });
+          const auth = authorize(scoped, { tenantId, action: "write" });
           if (auth.denied) return auth.denied;
           const allowLoopbackHttp = env.OAUTH_ALLOW_LOOPBACK_HTTP === "1";
           const allowedOAuthHosts = parseAllowedOAuthHosts(env.OAUTH_ALLOWED_HOSTS);
@@ -570,7 +559,7 @@ export default {
         if (url.pathname === "/api/accounts/oauth/complete" && method === "POST") {
           const body = await parseJsonBody(request);
           const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
-          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "write" });
+          const auth = authorize(scoped, { tenantId, action: "write" });
           if (auth.denied) return auth.denied;
           const allowLoopbackHttp = env.OAUTH_ALLOW_LOOPBACK_HTTP === "1";
           const vaultRegistry = await buildRuntimeVaultRegistry(env, service, tenantId);
@@ -591,7 +580,7 @@ export default {
           const sessionId = decodeURIComponent(cancelOAuthMatch[1]);
           const body = await parseJsonBody(request);
           const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
-          const auth = await resolveAndAuthorize(request, env, { tenantId, action: "write" });
+          const auth = authorize(scoped, { tenantId, action: "write" });
           if (auth.denied) return auth.denied;
           const record = await service.cancelOAuthSession(tenantId, sessionId, auth.caller.callerId, now);
           return jsonResponse(record, 200);
@@ -638,7 +627,7 @@ export default {
       try {
         const body = await parseJsonBody(request);
         const taskInput = sanitizeHttpTaskRequest(body);
-        const auth = await resolveAndAuthorize(request, env, {
+        const auth = authorize(scoped, {
           tenantId: taskInput.tenantId,
           resourceId: taskInput.action === "who_owns" ? taskInput.assetId : undefined,
           action: taskInput.isWrite ? "write" : "read",
