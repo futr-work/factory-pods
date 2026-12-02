@@ -179,7 +179,8 @@ npm test
 # Type check
 npm run check # or: npx tsc --noEmit
 
-# Run local development server with SQLite WAL
+# Run local development server (copy .dev.vars.example -> .dev.vars and set FACTORY_HUB_TOKEN)
+cp .dev.vars.example .dev.vars
 npm run dev
 ```
 

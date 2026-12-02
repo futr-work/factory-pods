@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 const RULES = [
   { name: "absolute home path", re: /\/Users\/[A-Za-z0-9._-]+|\/home\/[a-z][a-z0-9_-]*\/(?!runner\b)/ },
   { name: "personal GitHub handle", re: /hdiesel323/i },
+  { name: "private operator identifier", re: /quoteotter|walterhudson/i },
   { name: "tailnet hostname", re: /\b[a-z0-9-]+\.(?:tail[0-9a-f]{4,}\.)?ts\.net\b|\btail[0-9a-f]{6}\b/i },
   { name: "Cloudflare account subdomain", re: /\.[a-z0-9-]+\d+\.workers\.dev\b/i },
   { name: "real D1 database id", re: /"database_id"\s*:\s*"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"/i },

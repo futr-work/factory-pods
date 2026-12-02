@@ -7,9 +7,9 @@ Factory Pods are 100% open source. You can self-host any reference pod or custom
 ## 1. Quick Deploy to Cloudflare Workers (Recommended)
 
 ### Prerequisites
-- Node.js 20+
-- Free or Paid [Cloudflare Account](https://dash.cloudflare.com)
-- Cloudflare Wrangler CLI (`npm install -g wrangler`)
+- Node.js 22+ (`>=22.16.0` for `create-factory-pod`)
+- Free or Paid [Cloudflare Account](https://dash.cloudflare.com) (only required for remote deployment; local `wrangler dev` runs without an account)
+- Cloudflare Wrangler CLI (included as a workspace devDependency, or `npm install -g wrangler`)
 
 ### Step-by-Step
 
@@ -52,6 +52,8 @@ Every pod includes a dark-mode web cockpit and real-time execution logs.
 
 ```bash
 cd pods/starter
+cp .dev.vars.example .dev.vars
+# Set FACTORY_HUB_TOKEN in .dev.vars (e.g. openssl rand -hex 32)
 npm run dev
 ```
 
