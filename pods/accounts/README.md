@@ -21,7 +21,8 @@ npm run dev
 ## Endpoints
 
 - `GET /health` — open liveness probe
-- `GET /` — dark-mode operator cockpit (`FACTORY_HUB_TOKEN`)
+- `GET /` or `GET /ui` — operator overview and aggregate counts (`FACTORY_HUB_TOKEN`)
+- `GET /ui?tenantId=...` or `GET /?tenantId=...` — latest 20 audit events for one tenant (scoped credential with tenant-wide read access)
 - `POST /mcp` — MCP 2026-07-28 + Code Mode (`acc_who_owns`, `acc_query_matrix`, `acc_overlaps_and_gaps`, `acc_upsert_binding`, `acc_switch_vault`, `acc_ingest_discovery`, `acc_oauth_start`, `acc_oauth_status`)
 - `GET/POST /api/accounts/vault-backends`
 - `GET/POST /api/accounts/principals`
@@ -37,7 +38,7 @@ npm run dev
 - `GET /api/accounts/oauth/providers?tenantId=...`
 - `GET /api/accounts/oauth/sessions?tenantId=...`
 - `POST /api/accounts/oauth/start`, `POST /api/accounts/oauth/complete`, `POST /api/accounts/oauth/sessions/:sessionId/cancel`
-- `GET /api/accounts/oauth/callback` — static zero-secret OAuth redirect landing page
+- `GET /api/accounts/oauth/callback` — static zero-secret OAuth redirect landing page (requires a scoped or hub credential)
 
 ## Runtime Secrets & Configuration
 
