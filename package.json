@@ -14,7 +14,8 @@
     "test": "npm run --workspaces --if-present test",
     "scaffold": "node packages/create-factory-pod/bin/create.js",
     "check:public": "node tests/public-hygiene.mjs",
-    "test:root": "node --test tests/*.test.mjs"
+    "test:root": "node --test tests/*.test.mjs",
+    "test:tools": "node --test tools/model-governor-operator/tests/*.test.mjs && python3 -m unittest discover -s tools/model-governor-operator/tests -p '*test*.py'"
   },
   "keywords": [
     "factory-pods",

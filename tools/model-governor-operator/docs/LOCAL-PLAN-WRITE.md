@@ -2,10 +2,10 @@
 
 Run this workflow once to turn an approved brief into a plan and a written deliverable. It uses the local Google Antigravity CLI's consumer OAuth session. It runs independently of the Cloudflare Worker, the agent client's provider settings and the fleet scheduler.
 
-From the Model Governor pod directory, use Python 3.9+ on macOS or Linux with a signed-in `agy` CLI on PATH. The CLI and native conversation receipt layout were checked against version 1.5.11.
+From the repository root, use Python 3.9+ on macOS or Linux with a signed-in `agy` CLI on PATH. The CLI and native conversation receipt layout were checked against version 1.5.11.
 
 ```sh
-python3 bin/agy-plan-write.py \
+python3 tools/model-governor-operator/bin/agy-plan-write.py \
   --task-ref editorial/brief-17 \
   --task-class seo-video \
   --brief /path/to/approved-brief.txt \
@@ -34,5 +34,5 @@ The workflow ID names this specific pair and order. The run ID identifies one in
 Run the offline fixtures without a provider account:
 
 ```sh
-python3 -B tests/test_agy_plan_write.py
+python3 -B tools/model-governor-operator/tests/test_agy_plan_write.py
 ```

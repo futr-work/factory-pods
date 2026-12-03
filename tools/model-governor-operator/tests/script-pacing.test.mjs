@@ -9,7 +9,7 @@ import { fileURLToPath, URL } from 'node:url';
 const cli = fileURLToPath(new URL('../bin/check-script-pacing.mjs', import.meta.url));
 const spoken = { start: 0, end: 5, vo: 'Which cable powers the lamp?' };
 
-function run(shots: unknown, timings: unknown) {
+function run(shots, timings) {
   const dir = mkdtempSync(join(tmpdir(), 'pacing-'));
   try {
     const paths = [join(dir, 'shots.json'), join(dir, 'timings.json')];
