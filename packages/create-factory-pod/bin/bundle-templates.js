@@ -3,6 +3,7 @@
 import { cpSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isOperatorLocalPath } from "./template-filter.js";
 
 const pkgRoot = resolve(fileURLToPath(new URL(".", import.meta.url)), "..");
 const repoRoot = resolve(pkgRoot, "..", "..");
@@ -17,10 +18,7 @@ for (const name of TEMPLATES) {
   if (!existsSync(src)) throw new Error(`missing template source: ${src}`);
   cpSync(src, join(out, name), {
     recursive: true,
-    filter: (p) => {
-      const rel = relative(src, p);
-      return !/(^|[\\/])(node_modules|\.wrangler|\.git|\.dev\.vars)($|[\\/])/.test(rel) && !rel.endsWith("package-lock.json");
-    },
+    filter: (p) => !isOperatorLocalPath(relative(src, p)),
   });
 }
 

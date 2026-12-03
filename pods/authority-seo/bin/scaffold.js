@@ -14,8 +14,23 @@
  */
 
 import { existsSync, mkdirSync, cpSync, readFileSync, writeFileSync } from "node:fs";
-import { resolve, join } from "node:path";
+import { resolve, join, relative } from "node:path";
 import { execSync } from "node:child_process";
+
+// Operator-local files never belong in a scaffolded pod: env files, local databases,
+// build output, installed dependencies and VCS metadata. `.dev.vars.example` stays.
+const SKIP_SEGMENTS = new Set(["node_modules", ".git", ".wrangler", "dist", "data", "coverage", ".factory", ".turbo"]);
+
+function isOperatorLocal(root, src) {
+  const parts = relative(root, src).split(/[\\/]/).filter(Boolean);
+  if (parts.some((part) => SKIP_SEGMENTS.has(part))) return true;
+  const base = parts.at(-1) ?? "";
+  if (base === "package-lock.json" || base === ".DS_Store" || base.endsWith(".log")) return true;
+  if (/\.sqlite(?:-(?:wal|shm))?$/.test(base)) return true;
+  if (base === ".env" || base === ".dev.vars") return true;
+  if (/^\.env\./.test(base) || /^\.dev\.vars\./.test(base)) return !/\.example$/.test(base);
+  return false;
+}
 
 function parseArgs() {
   const args = process.argv.slice(2);
@@ -74,13 +89,7 @@ function main() {
   console.log("Copying chassis template files...");
   cpSync(templateDir, out, {
     recursive: true,
-    filter: (src) => {
-      return !src.includes("node_modules") &&
-             !src.includes(".git") &&
-             !src.includes("dist") &&
-             !src.includes(".wrangler") &&
-             !src.endsWith(".sqlite");
-    },
+    filter: (src) => !isOperatorLocal(templateDir, src),
   });
 
   // 2. Customize package.json

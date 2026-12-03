@@ -4,8 +4,13 @@ dist/
 .DS_Store
 *.log
 .env
-.env.local
+.env.*
+!.env.example
 .dev.vars
+.dev.vars.*
+!.dev.vars.example
 .factory/
+__pycache__/
+*.pyc
 packages/create-factory-pod/templates/
 bun.lock
