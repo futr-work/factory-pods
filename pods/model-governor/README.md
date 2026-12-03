@@ -326,18 +326,20 @@ These are outcomes for labeled work. Unlabeled traffic is outside the denominato
 
 ### Operator workflows
 
-The scripts and runbooks below live in [`tools/model-governor-operator/`](../../tools/model-governor-operator) at
-the repository root, outside this pod. They run on the operator's own machine with the signed-in first-party CLIs
-and never inside the deployed Worker. Nothing under `pods/model-governor/` imports them, and the
-`create-factory-pod` scaffolder does not copy them, so a generated pod carries only the Worker.
+The scripts and runbooks below live in
+[`tools/model-governor-operator/`](https://github.com/futr-work/factory-pods/tree/main/tools/model-governor-operator)
+at the repository root, outside this pod. They run on the operator's own machine with the signed-in first-party
+CLIs and never inside the deployed Worker. Nothing under `pods/model-governor/` imports them, and the
+`create-factory-pod` scaffolder does not copy them, so a generated pod carries only the Worker. The links point
+at GitHub because a scaffolded pod has no `tools/` directory of its own.
 
-- [Production sampling and routing evaluation](../../tools/model-governor-operator/docs/PRODUCTION-QUALITY.md)
+- [Production sampling and routing evaluation](https://github.com/futr-work/factory-pods/blob/main/tools/model-governor-operator/docs/PRODUCTION-QUALITY.md)
   describes an on-demand task sample and quality measures for different task families.
-- [Local plan/write workflow](../../tools/model-governor-operator/docs/LOCAL-PLAN-WRITE.md) produces linked OAuth
-  stage receipts for one explicit task using a signed-in `agy` CLI.
-- [Narration pacing check](../../tools/model-governor-operator/docs/PACING.md) measures one creative-production
-  constraint before rendering.
-- [Empty-output recovery for local extraction jobs](../../tools/model-governor-operator/docs/EMPTY-RECOVERY.md)
+- [Local plan/write workflow](https://github.com/futr-work/factory-pods/blob/main/tools/model-governor-operator/docs/LOCAL-PLAN-WRITE.md)
+  produces linked OAuth stage receipts for one explicit task using a signed-in `agy` CLI.
+- [Narration pacing check](https://github.com/futr-work/factory-pods/blob/main/tools/model-governor-operator/docs/PACING.md)
+  measures one creative-production constraint before rendering.
+- [Empty-output recovery for local extraction jobs](https://github.com/futr-work/factory-pods/blob/main/tools/model-governor-operator/docs/EMPTY-RECOVERY.md)
   covers inputs, the recovery switch, failure conditions and receipts.
 
 The Worker side of empty-output recovery is unchanged. A local Domain Scout run can opt in with
@@ -347,4 +349,4 @@ calling the signed-in CLI. A normal chat request uses the existing behavior. For
 `GET /api/governor/usage-receipts?id=<event-id>` reads a single usage row by primary key and requires an admin
 bearer token.
 
-For eligible named free extraction streams, the local runner can also explicitly authorize a single OAuth recovery on a governor-owned upstream deadline. See the [recovery runbook](../../tools/model-governor-operator/docs/EMPTY-RECOVERY.md). Newly generated daily usage reports expose per-route transport status counts, successful-call and all-attempt p95 latency, and counts of upstream timeouts with partial or unknown usage. Cost and token sums cannot recover a provider usage trailer that never arrived. Use task evidence and validated artifacts to compare result quality.
+For eligible named free extraction streams, the local runner can also explicitly authorize a single OAuth recovery on a governor-owned upstream deadline. See the [recovery runbook](https://github.com/futr-work/factory-pods/blob/main/tools/model-governor-operator/docs/EMPTY-RECOVERY.md). Newly generated daily usage reports expose per-route transport status counts, successful-call and all-attempt p95 latency, and counts of upstream timeouts with partial or unknown usage. Cost and token sums cannot recover a provider usage trailer that never arrived. Use task evidence and validated artifacts to compare result quality.

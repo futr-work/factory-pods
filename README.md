@@ -181,8 +181,12 @@ factory-pods/
 │   └── self-hosting.md            # Self-hosting on Cloudflare
 ```
 
-`pods/*` is a copy source: the CLI scaffolder, `bundle-templates.js` and each pod's own `bin/scaffold.js` all
-copy a template directory verbatim. Anything operator-specific therefore belongs in `tools/`, never in a pod.
+`pods/*` is a copy source. The CLI scaffolder and `bundle-templates.js` share one filter in
+`packages/create-factory-pod/bin/template-filter.js`; the four pods that ship a `bin/scaffold.js` (`starter`,
+`model-governor`, `sentinel-radar`, `authority-seo`) apply the same exclusion rules from their own copy.
+Operator-local state therefore never travels with a template: env files, local database files, build output,
+installed dependencies and VCS metadata, while `.env.example` and `.dev.vars.example` ship as documentation.
+Anything operator-specific belongs in `tools/`, never in a pod.
 
 ### Running Tests Across All Pods
 
@@ -205,7 +209,7 @@ Every push and pull request runs, and must pass:
 - **gitleaks** over the full history, failing the build on any finding.
 - **Public hygiene** (`npm run check:public`): no absolute home paths, personal handles, tailnet hostnames, Cloudflare account subdomains or real D1 database ids in tracked files.
 - **Build, type check and tests** for every package and pod.
-- **Packaging** (`npm run test:root`): scaffolding and tarball bundling never carry operator-local env files, local databases or build output.
+- **Packaging** (`npm run test:root`): scaffolding and tarball bundling never carry operator-local env files, local database files or build output. The probes build their fixture from tracked files, so untracked state in a checkout cannot influence the result.
 - **Operator tooling** (`npm run test:tools`): the scripts under `tools/` keep passing offline.
 - **Quickstart end to end**: packs the kernel and scaffolder, scaffolds a pod in an empty directory, installs it from the packed tarballs, type-checks and tests it.
 
