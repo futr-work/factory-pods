@@ -26,7 +26,7 @@ function isOperatorLocal(root, src) {
   if (parts.some((part) => SKIP_SEGMENTS.has(part))) return true;
   const base = parts.at(-1) ?? "";
   if (base === "package-lock.json" || base === ".DS_Store" || base.endsWith(".log")) return true;
-  if (/\.sqlite(?:-(?:wal|shm))?$/.test(base)) return true;
+  if (/\.(?:db|sqlite|sqlite3)(?:-(?:wal|shm|journal))?$/.test(base)) return true;
   if (base === ".env" || base === ".dev.vars") return true;
   if (/^\.env\./.test(base) || /^\.dev\.vars\./.test(base)) return !/\.example$/.test(base);
   return false;
