@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isOperatorLocalPath } from "./template-filter.js";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 const pkgRoot = resolve(__dirname, "..");
@@ -102,10 +103,7 @@ async function main() {
   mkdirSync(destPath, { recursive: true });
   cpSync(source.dir, destPath, {
     recursive: true,
-    filter: (src) => {
-      const rel = relative(source.dir, src);
-      return !/(^|[\\/])(node_modules|\.wrangler|\.git|\.dev\.vars)($|[\\/])/.test(rel) && !rel.endsWith("package-lock.json");
-    },
+    filter: (src) => !isOperatorLocalPath(relative(source.dir, src)),
   });
 
   // Tests stay hermetic outside the monorepo: ship the network guards with the pod.
