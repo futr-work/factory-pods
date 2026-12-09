@@ -1,10 +1,10 @@
 {
   "name": "@futr-work/create-factory-pod",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Scaffold a new autonomous worker pod on Cloudflare Workers and MCP v2",
   "type": "module",
   "bin": {
-    "create-factory-pod": "./bin/create.js"
+    "create-factory-pod": "bin/create.js"
   },
   "files": [
     "bin",
