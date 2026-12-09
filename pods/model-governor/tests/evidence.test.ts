@@ -15,7 +15,7 @@ function fixture() {
   const env = { DB, GOVERNOR_ADMIN_TOKEN: "admin", GOVERNOR_CLIENT_TOKEN: "client", FACTORY_HUB_TOKEN: "hub" };
   function request(method: string, path: string, auth = "Bearer admin", body?: unknown) {
     return worker.fetch(new Request("https://gov.test/api/governor/" + path, {
-      method, headers: { Authorization: auth }, body: body === undefined ? undefined : JSON.stringify(body),
+      method, headers: body === undefined ? { Authorization: auth } : { Authorization: auth, "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body),
     }), env);
   }
   return { sqlite, DB, env, request };

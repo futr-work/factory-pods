@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Public-repo hygiene gate. Fails if any tracked file carries operator-private details:
 // absolute home paths, tailnet hostnames, Cloudflare account subdomains, real D1 database ids,
-// secrets manager project ids, internal integration or vendor names, or optional terms from PUBLIC_HYGIENE_DENYLIST.
+// secrets manager project ids, or terms from PUBLIC_HYGIENE_DENYLIST (a comma-separated CI secret, so
+// the names it guards are never published in this file).
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 
@@ -15,8 +16,6 @@ const RULES = [
   { name: "Cloudflare account subdomain", re: /\.[a-z0-9-]+\d+\.workers\.dev\b/i },
   { name: "real D1 database id", re: /"database_id"\s*:\s*"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"/i },
   { name: "secrets manager project id", re: /--projectId=[0-9a-f-]{36}/i },
-  { name: "internal integration name", re: /\b(?:orrery|openbot|openmaus)\b/i },
-  { name: "vendor-specific sourcing term", re: /\b(?:park\.io|dynadot)\b/i },
 ];
 
 // The gate names these terms in its own ruleset, so it never scans itself.

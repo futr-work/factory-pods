@@ -32,6 +32,8 @@ jobs:
         with:
           node-version: 22
       - run: node tests/public-hygiene.mjs
+        env:
+          PUBLIC_HYGIENE_DENYLIST: ${{ secrets.PUBLIC_HYGIENE_DENYLIST }}
 
   test:
     name: build, check, test

@@ -166,10 +166,13 @@ async function main() {
   console.log(`Next steps:`);
   console.log(`  1. cd ${targetDir}`);
   console.log(`  2. npm install`);
-  console.log(`  3. npm run dev     # local edge runtime + cockpit on http://localhost:8787`);
+  console.log(`  3. npx wrangler d1 execute DB --local --file=schema.sql   # create the local tables`);
+  console.log(`  4. npm run dev     # local edge runtime + cockpit on http://localhost:8787`);
   console.log(`     (cockpit password: the FACTORY_HUB_TOKEN in .dev.vars)`);
-  console.log(`  4. npx wrangler d1 create ${podName}-db   # paste the id into wrangler.jsonc`);
-  console.log(`  5. npx wrangler secret put FACTORY_HUB_TOKEN && npx wrangler deploy\n`);
+  console.log(`\nTo deploy:`);
+  console.log(`  5. npx wrangler d1 create ${podName}-db   # paste the id into wrangler.jsonc`);
+  console.log(`  6. npx wrangler d1 execute DB --remote --file=schema.sql`);
+  console.log(`  7. npx wrangler secret put FACTORY_HUB_TOKEN && npx wrangler deploy\n`);
 }
 
 main().catch((err) => {

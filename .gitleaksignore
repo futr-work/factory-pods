@@ -1,4 +1,4 @@
-# False-positive multiline private-key regex match spanning lines 48-327 of TypeScript unit test code
-# in squashed historical commit fae25cf (synthetic PEM markers in pods/accounts/tests/accounts.test.ts).
-fae25cf69fe92e6fb4beb2af3155f97fa5072110:pods/accounts/tests/accounts.test.ts:private-key:48
+# False-positive private-key match in pods/accounts/tests/accounts.test.ts: a test helper that wraps a key
+# generated at test time in PEM markers. HEAD splits the markers; this covers b2a90b0, where they were
+# first written. (An earlier entry named fae25cf, a squash SHA that never landed on main, so it never matched.)
 b2a90b0534d9e8b4702f9fe791201231379b205a:pods/accounts/tests/accounts.test.ts:private-key:48

@@ -1,5 +1,5 @@
 import { toPodStorage, PodStorage } from "@futr-work/pod-kernel/storage";
-import { authGate } from "@futr-work/pod-kernel/auth";
+import { authGate, cockpitSecurityHeaders, newCspNonce } from "@futr-work/pod-kernel/auth";
 import { loadPodConfig } from "./config.js";
 import { TincanClient } from "@futr-work/pod-kernel/tincan";
 import { activeHandler } from "./handler.js";
@@ -101,12 +101,13 @@ export default {
       const messages = await getMessages(db, 20);
       const hbRow = await db.prepare("SELECT value_json FROM pod_info WHERE key = 'heartbeat'").first<any>();
       const lastHb = hbRow?.value_json ? JSON.parse(hbRow.value_json) : null;
-      const html = renderPodUiHtml(config, tasks, messages, lastHb);
+      const nonce = newCspNonce();
+      const html = renderPodUiHtml(config, tasks, messages, lastHb, nonce);
 
       if (method === "HEAD") {
         return new Response(null, { status: 200, headers: { ...corsHeaders, "Content-Type": "text/html; charset=utf-8" } });
       }
-      return new Response(html, { status: 200, headers: { ...corsHeaders, "Content-Type": "text/html; charset=utf-8" } });
+      return new Response(html, { status: 200, headers: { ...corsHeaders, ...cockpitSecurityHeaders(nonce), "Content-Type": "text/html; charset=utf-8" } });
     }
 
     // API: Ingest & Execute Task

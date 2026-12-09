@@ -8,7 +8,8 @@ export function renderPodUiHtml(
   telemetryStats?: any,
   modelCatalog: any[] = [],
   heartbeatInfo: any = null,
-  usageReport: UsageReport | null = null
+  usageReport: UsageReport | null = null,
+  nonce = ""
 ): string {
   const completedCount = tasks.filter((t) => t.status === "completed").length;
   const runningCount = tasks.filter((t) => t.status === "running").length;
@@ -28,7 +29,7 @@ export function renderPodUiHtml(
     return `
       <tr>
         <td class="mono font-xs">
-          <div style="font-weight: 600; color: #60a5fa;">${t.taskId}</div>
+          <div style="font-weight: 600; color: #60a5fa;">${escapeHtml(t.taskId)}</div>
         </td>
         <td style="max-width: 320px;">
           <div style="font-weight: 600; color: #f8fafc; font-size: 0.85rem;">${escapeHtml(humanDef.title)}</div>
@@ -36,7 +37,7 @@ export function renderPodUiHtml(
           <div style="margin-top: 4px;"><span class="badge-topic font-xs">${escapeHtml(t.topic)}</span></div>
         </td>
         <td class="font-xs">${escapeHtml(t.source)}</td>
-        <td><span class="badge" style="background: rgba(255,255,255,0.06); color: ${statusColor};">${t.status}</span></td>
+        <td><span class="badge" style="background: rgba(255,255,255,0.06); color: ${statusColor};">${escapeHtml(t.status)}</span></td>
         <td class="mono font-xs">${new Date(t.createdAt).toLocaleTimeString()}</td>
         <td>
           <details>
@@ -339,7 +340,7 @@ export function renderPodUiHtml(
         <span class="live-dot" style="background: ${isHeartbeatFresh ? '#10b981' : '#94a3b8'};"></span>
         <span id="hbLabel">${isHeartbeatFresh ? 'Heartbeat Active' : 'Heartbeat Ready'}</span>
       </span>
-      <button id="hbBtn" class="btn-action" style="padding: 4px 12px; font-size: 0.78rem;" onclick="triggerHeartbeat()">Send Heartbeat</button>
+      <button id="hbBtn" class="btn-action" style="padding: 4px 12px; font-size: 0.78rem;">Send Heartbeat</button>
     </div>
   </div>
 
@@ -432,7 +433,7 @@ export function renderPodUiHtml(
         <textarea id="taskInput" placeholder="Submit mock task JSON or instruction e.g. { 'topic': 'data.process', 'payload': { 'recordId': 'rec_101', 'action': 'analyze' } }"></textarea>
         <div class="form-controls">
           <span id="triggerMsg" style="font-size: 0.82rem;"></span>
-          <button class="btn-action" onclick="executeMockTask()">Execute Task</button>
+          <button id="taskBtn" class="btn-action">Execute Task</button>
         </div>
       </div>
     </div>
@@ -465,7 +466,7 @@ export function renderPodUiHtml(
 
   <div id="toastContainer" style="position:fixed; bottom:20px; right:20px; z-index:99999; display:flex; flex-direction:column; gap:8px;"></div>
 
-  <script>
+  <script nonce="${escapeHtml(nonce)}">
     function showToast(message, type = "success") {
       const container = document.getElementById("toastContainer");
       if (!container) return;
@@ -552,14 +553,16 @@ export function renderPodUiHtml(
         msg.style.color = "#ef4444";
       }
     }
+    document.getElementById("hbBtn")?.addEventListener("click", triggerHeartbeat);
+    document.getElementById("taskBtn")?.addEventListener("click", executeMockTask);
   </script>
 </body>
 </html>`;
 }
 
-function escapeHtml(str: string): string {
-  if (!str) return "";
-  return str
+function escapeHtml(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  return String(value)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
