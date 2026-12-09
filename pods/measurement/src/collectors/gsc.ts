@@ -758,7 +758,7 @@ export async function collectGscWindow(params: {
           endDate: params.windowEnd,
           dimensions: dimQueryDimensions,
           type: searchType,
-          rowLimit: params.maxRowsPerWindow,
+          rowLimit: Math.min(params.maxRowsPerWindow, 500),
           dataState: "final",
         },
         dimQueryDimensions.length
@@ -768,7 +768,7 @@ export async function collectGscWindow(params: {
       }
       dimRows = dimRes.rows;
       dimRawBody = dimRes.rawBody;
-      if (dimRows.length >= params.maxRowsPerWindow) {
+      if (dimRows.length >= Math.min(params.maxRowsPerWindow, 500)) {
         truncated = true;
       }
     } else {
@@ -778,7 +778,7 @@ export async function collectGscWindow(params: {
   }
 
   // Finalize slice & truncation BEFORE hashing evidence identity so config/row-limit changes produce a new revision cleanly
-  const maxDimObservations = Math.min(dimRows.length, 4000);
+  const maxDimObservations = Math.min(dimRows.length, Math.min(params.maxRowsPerWindow, 500));
   if (dimRows.length > maxDimObservations) {
     truncated = true;
   }

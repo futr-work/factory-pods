@@ -121,6 +121,18 @@ function isValidOptionalNonNegativeNumber(value: unknown): boolean {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
+function isValidOptionalPosition(value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  return typeof value === "number" && Number.isFinite(value) && (value >= 0 || value === -1);
+}
+
+function firstPositivePosition(...values: unknown[]): number | null {
+  for (const value of values) {
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+  }
+  return null;
+}
+
 function formatRatio(num: number, den: number): string {
   if (!Number.isFinite(num) || !Number.isFinite(den) || den <= 0) return "0";
   const fixed = (num / den).toFixed(12).replace(/\.?0+$/, "");
@@ -225,9 +237,9 @@ function parseBingEnvelope(rawBody: string): { ok: true; items: any[] } | { ok: 
     if (
       !isRequiredNonNegativeNumber(rawClicks) ||
       !isRequiredNonNegativeNumber(rawImpressions) ||
-      !isValidOptionalNonNegativeNumber(item.AvgImpressionPosition) ||
-      !isValidOptionalNonNegativeNumber(item.AvgClickPosition) ||
-      !isValidOptionalNonNegativeNumber(item.position)
+      !isValidOptionalPosition(item.AvgImpressionPosition) ||
+      !isValidOptionalPosition(item.AvgClickPosition) ||
+      !isValidOptionalPosition(item.position)
     ) {
       return { ok: false, errorMessage: `Bing Webmaster API d[${i}] is missing or has invalid required metric values` };
     }
@@ -557,8 +569,7 @@ export async function collectBingWindow(params: {
   for (const { day, item } of siteWindowRows) {
     const clicks = safeNonNegativeInt(item.Clicks ?? item.clicks);
     const impressions = safeNonNegativeInt(item.Impressions ?? item.impressions);
-    const avgPosRaw = item.AvgImpressionPosition ?? item.AvgClickPosition ?? item.position ?? null;
-    const avgPos = avgPosRaw !== null && avgPosRaw !== undefined && Number.isFinite(Number(avgPosRaw)) && Number(avgPosRaw) > 0 ? Number(avgPosRaw) : null;
+    const avgPos = firstPositivePosition(item.AvgImpressionPosition, item.AvgClickPosition, item.position);
     sourceTotalClicks += clicks;
     interpretedTotalClicks += clicks;
     await pushBingQuad(
@@ -574,8 +585,7 @@ export async function collectBingWindow(params: {
   for (const { day, item } of queryWindowRows.slice(0, maxSlice)) {
     const queryText = String(item.Query ?? item.query ?? "").trim();
     if (!queryText) continue;
-    const avgPosRaw = item.AvgImpressionPosition ?? item.AvgClickPosition ?? null;
-    const avgPos = avgPosRaw !== null && avgPosRaw !== undefined && Number(avgPosRaw) > 0 ? Number(avgPosRaw) : null;
+    const avgPos = firstPositivePosition(item.AvgImpressionPosition, item.AvgClickPosition);
     await pushBingQuad(
       day,
       Number(item.Clicks ?? 0),
@@ -589,8 +599,7 @@ export async function collectBingWindow(params: {
   for (const { day, item } of pageWindowRows.slice(0, maxSlice)) {
     const pageUrl = String(item.Query ?? item.Page ?? item.Url ?? item.url ?? "").trim();
     if (!pageUrl) continue;
-    const avgPosRaw = item.AvgImpressionPosition ?? item.AvgClickPosition ?? null;
-    const avgPos = avgPosRaw !== null && avgPosRaw !== undefined && Number(avgPosRaw) > 0 ? Number(avgPosRaw) : null;
+    const avgPos = firstPositivePosition(item.AvgImpressionPosition, item.AvgClickPosition);
     await pushBingQuad(
       day,
       Number(item.Clicks ?? 0),

@@ -6,9 +6,9 @@ import { fileURLToPath } from "node:url";
 import { sha256Hex } from "@futr-work/pod-kernel/auth";
 import { SqliteFileStorage } from "@futr-work/pod-kernel/storage/sqlite";
 import worker, { type Env } from "../src/worker.js";
-import { MeasurementService } from "../src/service.js";
+import { ensureMeasurementSchemaUpgraded, MeasurementService } from "../src/service.js";
 import { MeasurementCollectorScheduler } from "../src/collectors/scheduler.js";
-import { parseBingDateToUtc, BING_SOURCE } from "../src/collectors/bing.js";
+import { collectBingWindow, parseBingDateToUtc, BING_SOURCE } from "../src/collectors/bing.js";
 import {
   fetchBoundedProviderText,
   GSC_SOURCE,
@@ -379,6 +379,108 @@ test("Bing Webmaster collector separates metrics/source from GSC, parses strict 
   const statusRes = await h.apiReq("/api/measurement/collectors/status?tenantId=tenant-a", { token: h.alphaToken });
   assert.equal(statusRes.status, 200);
   assert.ok(!JSON.stringify(statusRes.json).includes(secretKey));
+});
+
+test("accounts-pod scoped credentials require and honor the exact live binding", async () => {
+  const credentials = JSON.stringify({
+    "bing:accounts": { kind: "bing_api_key", tenantId: "tenant-a", scopeSource: "accounts_pod", apiKey: syntheticToken("accounts") },
+  });
+  assert.deepEqual(parseCollectorCredentials(JSON.stringify({ bad: { kind: "bing_api_key", tenantId: "tenant-a", apiKey: syntheticToken("unscoped") } })), {});
+  const h = await createHarness({
+    collectorCredentials: JSON.parse(credentials),
+    fetchImpl: async (input) => {
+      const method = String(input).split("/").pop()?.split("?")[0];
+      return new Response(JSON.stringify({ d: method === "GetRankAndTrafficStats" ? [{ Date: "2026-11-10", Clicks: 1, Impressions: 2, AvgImpressionPosition: 2 }] : [] }), { status: 200 });
+    },
+  });
+  const binding = { resourceId: "site:alpha.example", connector: "bing_webmaster", sourceResourceId: "https://alpha.example/", credentialRef: "bing:accounts" };
+  const accountsClient = { fetchCollectorPlan: async () => ({ tenantId: "tenant-a", source: "service_binding" as const, totalAssets: 1, bindings: [{ ...binding, assetId: "asset-alpha", canonicalName: "Alpha", accountId: "account-alpha", accountLabel: "Alpha", ownerEmail: null, connectionId: "bing:accounts", vaultBackendId: null, vaultDriver: null, vaultUri: null, connectionStatus: "active", hasOverlap: false, isCanonical: true }], overlaps: [] }) };
+  const scheduler = new MeasurementCollectorScheduler(h.db, h.service, { collectorCredentialsRaw: credentials, fetchImpl: h.env.COLLECTOR_FETCH, accountsClient: accountsClient as any });
+  const schedule = await scheduler.upsertSchedule({ tenantId: "tenant-a", resourceId: binding.resourceId, connector: "bing_webmaster", sourceResourceId: binding.sourceResourceId, credentialRef: binding.credentialRef, zeroSpendConfirmed: true }, Date.now());
+  const run = await scheduler.executeSchedule(schedule, { windowStart: "2026-11-10", windowEnd: "2026-11-10", force: true });
+  assert.equal(run.status, "succeeded");
+
+  await assert.rejects(() => new MeasurementCollectorScheduler(h.db, h.service, { collectorCredentialsRaw: credentials }).upsertSchedule({ tenantId: "tenant-a", resourceId: binding.resourceId, connector: "bing_webmaster", sourceResourceId: binding.sourceResourceId, credentialRef: binding.credentialRef, zeroSpendConfirmed: true }));
+  const deniedClient = { fetchCollectorPlan: async () => ({ tenantId: "tenant-a", source: "service_binding" as const, totalAssets: 0, bindings: [], overlaps: [] }) };
+  const deniedScheduler = new MeasurementCollectorScheduler(h.db, h.service, { collectorCredentialsRaw: credentials, accountsClient: deniedClient as any });
+  const denied = await deniedScheduler.executeSchedule(schedule, { windowStart: "2026-11-11", windowEnd: "2026-11-11", force: true });
+  assert.equal(denied.status, "blocked");
+  assert.equal(denied.errorClass, "credential_scope_denied");
+
+  const unavailableClient = { fetchCollectorPlan: async () => { throw new Error("network unavailable"); } };
+  const unavailableScheduler = new MeasurementCollectorScheduler(h.db, h.service, { collectorCredentialsRaw: credentials, accountsClient: unavailableClient as any });
+  const unavailable = await unavailableScheduler.executeSchedule(schedule, { windowStart: "2026-11-12", windowEnd: "2026-11-12", force: true });
+  assert.equal(unavailable.status, "failed");
+  assert.equal(unavailable.errorClass, "accounts_pod_unavailable");
+
+  const emptyBindingClient = { fetchCollectorPlan: async () => ({
+    tenantId: "tenant-a", source: "service_binding" as const, totalAssets: 1,
+    bindings: [{ ...binding, credentialRef: "", assetId: "asset-alpha", canonicalName: "Alpha", accountId: "account-alpha", accountLabel: "Alpha", ownerEmail: null, connectionId: null, vaultBackendId: null, vaultDriver: null, vaultUri: null, connectionStatus: "active", hasOverlap: false, isCanonical: true }], overlaps: [],
+  }) };
+  await assert.rejects(() => new MeasurementCollectorScheduler(h.db, h.service, { collectorCredentialsRaw: credentials, accountsClient: emptyBindingClient as any }).upsertSchedule({
+    tenantId: "tenant-a", resourceId: binding.resourceId, connector: "bing_webmaster", sourceResourceId: binding.sourceResourceId, credentialRef: binding.credentialRef, zeroSpendConfirmed: true,
+  }), /does not authorize|non-empty credentialRef/);
+
+  const wildcardBindingClient = { fetchCollectorPlan: async () => ({
+    tenantId: "tenant-a", source: "service_binding" as const, totalAssets: 1,
+    bindings: [{ ...binding, resourceId: "*", assetId: "asset-alpha", canonicalName: "Alpha", accountId: "account-alpha", accountLabel: "Alpha", ownerEmail: null, connectionId: "bing:accounts", vaultBackendId: null, vaultDriver: null, vaultUri: null, connectionStatus: "active", hasOverlap: false, isCanonical: true }], overlaps: [],
+  }) };
+  await assert.rejects(() => new MeasurementCollectorScheduler(h.db, h.service, { collectorCredentialsRaw: credentials, accountsClient: wildcardBindingClient as any }).upsertSchedule({
+    tenantId: "tenant-a", resourceId: binding.resourceId, connector: "bing_webmaster", sourceResourceId: binding.sourceResourceId, credentialRef: binding.credentialRef, zeroSpendConfirmed: true,
+  }), /does not authorize/);
+});
+
+test("measurement schema upgrade restores revision lookup index and Bing accepts only the -1 position sentinel", async () => {
+  const h = await createHarness();
+  await h.db.prepare("DROP INDEX idx_ms_obs_rev_lookup").run();
+  await ensureMeasurementSchemaUpgraded(h.db);
+  const idx = await h.db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_ms_obs_rev_lookup'").first<any>();
+  assert.equal(idx?.name, "idx_ms_obs_rev_lookup");
+
+  const makeFetch = (item: any): FetchLike => async () => new Response(JSON.stringify({ d: [item] }), { status: 200 });
+  const base = { Date: "2026-11-10", Clicks: 0, Impressions: 12, AvgClickPosition: -1, AvgImpressionPosition: -1 };
+  const unknown = await collectBingWindow({ tenantId: "tenant-a", resourceId: "site:alpha.example", siteUrl: "https://alpha.example/", windowStart: "2026-11-10", windowEnd: "2026-11-10", dimensions: [], maxRowsPerWindow: 10, reserveRequest: async () => true, credential: { kind: "bing_api_key", tenantId: "tenant-a", allowedProperties: { "site:alpha.example": ["https://alpha.example/"] }, apiKey: syntheticToken("bing") }, secretsToRedact: [], fetchImpl: makeFetch(base) });
+  assert.equal(unknown.ok, true);
+  if (unknown.ok) assert.equal(unknown.observations.find((o: any) => o.metricId === "bing_position")?.dimensions.value_status, "unknown");
+  const measured = await collectBingWindow({ tenantId: "tenant-a", resourceId: "site:alpha.example", siteUrl: "https://alpha.example/", windowStart: "2026-11-10", windowEnd: "2026-11-10", dimensions: [], maxRowsPerWindow: 10, reserveRequest: async () => true, credential: { kind: "bing_api_key", tenantId: "tenant-a", allowedProperties: { "site:alpha.example": ["https://alpha.example/"] }, apiKey: syntheticToken("bing") }, secretsToRedact: [], fetchImpl: makeFetch({ ...base, AvgImpressionPosition: 4.2 }) });
+  assert.equal(measured.ok, true);
+  if (measured.ok) assert.equal(measured.observations.find((o: any) => o.metricId === "bing_position")?.valueText, "4.2");
+  for (const field of ["Clicks", "Impressions"]) {
+    const invalid = await collectBingWindow({ tenantId: "tenant-a", resourceId: "site:alpha.example", siteUrl: "https://alpha.example/", windowStart: "2026-11-10", windowEnd: "2026-11-10", dimensions: [], maxRowsPerWindow: 10, reserveRequest: async () => true, credential: { kind: "bing_api_key", tenantId: "tenant-a", allowedProperties: { "site:alpha.example": ["https://alpha.example/"] }, apiKey: syntheticToken("bing") }, secretsToRedact: [], fetchImpl: makeFetch({ ...base, [field]: -1 }) });
+    assert.equal(invalid.ok, false);
+    if (!invalid.ok) assert.equal(invalid.errorClass, "provider_malformed_response");
+  }
+});
+
+test("collector commits observations in sequential batches of at most 200", async () => {
+  assert.match(readFileSync(join(here, "../src/worker.ts"), "utf8"), /runDueSchedules\(\{ maxSchedules: 5, maxWindows: 1 \}\)/);
+  const queryRows = Array.from({ length: 150 }, (_, i) => ({ Date: "2026-11-10", Query: `query-${i}`, Clicks: i, Impressions: 100 + i, AvgImpressionPosition: 3 }));
+  const h = await createHarness({ collectorCredentials: { "bing:alpha": { kind: "bing_api_key", tenantId: "tenant-a", allowedProperties: { "site:alpha.example": ["https://alpha.example/"] }, apiKey: syntheticToken("chunk") } }, fetchImpl: async (input) => new Response(JSON.stringify({ d: String(input).includes("GetQueryStats") ? queryRows : [{ Date: "2026-11-10", Clicks: 1, Impressions: 2, AvgImpressionPosition: 3 }] }), { status: 200 }) });
+  const scheduler = new MeasurementCollectorScheduler(h.db, h.service, { collectorCredentialsRaw: h.env.COLLECTOR_CREDENTIALS, fetchImpl: h.env.COLLECTOR_FETCH });
+  const schedule = await scheduler.upsertSchedule({ tenantId: "tenant-a", resourceId: "site:alpha.example", connector: "bing_webmaster", sourceResourceId: "https://alpha.example/", credentialRef: "bing:alpha", dimensions: ["query"], zeroSpendConfirmed: true }, Date.now());
+  const original = h.service.ingestAtomicBatch.bind(h.service);
+  const chunks: number[] = [];
+  (h.service as any).ingestAtomicBatch = async (input: any, ...rest: any[]) => { chunks.push(input.groups[0].observations.length); return original(input, ...rest); };
+  const outcome = await scheduler.executeSchedule(schedule, { windowStart: "2026-11-10", windowEnd: "2026-11-10", force: true });
+  assert.equal(outcome.status, "succeeded");
+  assert.deepEqual(chunks, [200, 200, 200, 4]);
+  assert.equal(outcome.cursorDate, "2026-11-10");
+});
+
+test("collector does not advance cursor when the second 200-observation chunk fails", async () => {
+  const queryRows = Array.from({ length: 162 }, (_, i) => ({ Date: "2026-11-10", Query: `query-${i}`, Clicks: i, Impressions: 100 + i, AvgImpressionPosition: 3 }));
+  const h = await createHarness({ collectorCredentials: { "bing:alpha": { kind: "bing_api_key", tenantId: "tenant-a", allowedProperties: { "site:alpha.example": ["https://alpha.example/"] }, apiKey: syntheticToken("chunk-failure") } }, fetchImpl: async (input) => new Response(JSON.stringify({ d: String(input).includes("GetQueryStats") ? queryRows : [{ Date: "2026-11-10", Clicks: 1, Impressions: 2, AvgImpressionPosition: 3 }] }), { status: 200 }) });
+  const scheduler = new MeasurementCollectorScheduler(h.db, h.service, { collectorCredentialsRaw: h.env.COLLECTOR_CREDENTIALS, fetchImpl: h.env.COLLECTOR_FETCH });
+  const schedule = await scheduler.upsertSchedule({ tenantId: "tenant-a", resourceId: "site:alpha.example", connector: "bing_webmaster", sourceResourceId: "https://alpha.example/", credentialRef: "bing:alpha", dimensions: ["query"], zeroSpendConfirmed: true }, Date.now());
+  const original = h.service.ingestAtomicBatch.bind(h.service);
+  (h.service as any).ingestAtomicBatch = async (input: any, ...rest: any[]) => {
+    if (input.groups[0].cursor === "chunk-2") throw new Error("synthetic chunk failure");
+    return original(input, ...rest);
+  };
+  const outcome = await scheduler.executeSchedule(schedule, { windowStart: "2026-11-10", windowEnd: "2026-11-10", force: true });
+  assert.equal(outcome.status, "failed");
+  const row = await h.db.prepare("SELECT cursor_date FROM ms_collector_schedules WHERE schedule_id = ?").bind(schedule.scheduleId).first<any>();
+  assert.equal(row?.cursor_date, null);
 });
 
 test("Authoritative provider-property isolation, zero-spend fail-closed guard, quota/retry exhaustion, and pre-DB auth", async () => {

@@ -31,13 +31,14 @@ import {
   type CollectorCredentialEntry,
 } from "./credentials.js";
 import { collectGscWindow, gscMetricDefinitions, GSC_SOURCE, type FetchLike } from "./gsc.js";
+import type { AccountsPodClient } from "./accounts-client.js";
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const VALID_CONNECTORS = new Set<CollectorConnector>(["gsc", "bing_webmaster"]);
 const MAX_BACKFILL_WINDOWS_PER_CALL = 31;
 const BASE_RETRY_COOLDOWN_SEC = 300;
 const SCHEDULE_LEASE_MS = 5 * 60 * 1000;
-const MAX_ATOMIC_OBS = 1000;
+const COLLECTOR_COMMIT_CHUNK_OBS = 200;
 
 export class ScheduleLeaseLostError extends Error {
   constructor(message = "Schedule execution lease expired or was preempted") {
@@ -165,6 +166,7 @@ export class MeasurementCollectorScheduler {
       fetchImpl?: FetchLike;
       timeoutMs?: number;
       leaseMs?: number;
+      accountsClient?: AccountsPodClient;
     } = {}
   ) {
     this.credentials = parseCollectorCredentials(opts.collectorCredentialsRaw);
@@ -211,6 +213,15 @@ export class MeasurementCollectorScheduler {
     });
     if (!credCheck.ok) {
       throw new ForbiddenError(credCheck.reason);
+    }
+    if (credCheck.credential.scopeSource === "accounts_pod") {
+      await this.assertAccountsBindingAuthorized({
+        tenantId,
+        resourceId,
+        connector: raw.connector,
+        sourceResourceId,
+        credentialRef,
+      });
     }
 
     const cadenceSec = raw.cadenceSec ?? 86400;
@@ -357,6 +368,37 @@ export class MeasurementCollectorScheduler {
       .bind(scheduleId)
       .first<any>();
     return mapScheduleRow(updated);
+  }
+
+  private async assertAccountsBindingAuthorized(params: {
+    tenantId: string;
+    resourceId: string;
+    connector: CollectorConnector;
+    sourceResourceId: string;
+    credentialRef: string;
+  }): Promise<void> {
+    if (!params.credentialRef.trim()) {
+      throw new ForbiddenError("accounts-pod binding must specify a non-empty credentialRef");
+    }
+    if (!this.opts.accountsClient) {
+      throw new ForbiddenError("accounts-pod credential scope requires a configured accounts-pod client");
+    }
+    const plan = await this.opts.accountsClient.fetchCollectorPlan(params.tenantId, this.credentials);
+    const binding = plan.bindings.find(
+      (candidate) =>
+        candidate.resourceId === params.resourceId &&
+        candidate.connector === params.connector &&
+        candidate.sourceResourceId === params.sourceResourceId
+    );
+    if (
+      !binding ||
+      binding.resourceId === "*" ||
+      binding.sourceResourceId === "*" ||
+      !binding.credentialRef.trim() ||
+      binding.credentialRef !== params.credentialRef
+    ) {
+      throw new ForbiddenError("accounts-pod binding does not authorize this collector schedule");
+    }
   }
 
   public async getScheduleById(tenantId: string, scheduleId: string): Promise<CollectorScheduleRecord | null> {
@@ -1303,6 +1345,41 @@ export class MeasurementCollectorScheduler {
         };
       }
 
+      // Accounts-pod-scoped credentials are valid only when the live canonical binding
+      // authorizes this exact tenant/resource/provider tuple. Fetch failures remain retryable.
+      if (credRes.credential.scopeSource === "accounts_pod") {
+        if (!this.opts.accountsClient) {
+          const recorded = await this.recordBlockedOrFailedCoverage(
+            { ...schedule, cursorDate, consecutiveFailures }, leaseOwner, leaseMs, currentDay, currentDay,
+            "failed", "accounts_pod_unavailable", "accounts-pod client is not configured", true, getNow, getClockOffsetMs
+          );
+          return { scheduleId: schedule.scheduleId, tenantId: schedule.tenantId, resourceId: schedule.resourceId,
+            connector: schedule.connector, status: recorded.effectiveStatus, windowsProcessed: 0, inserted: 0,
+            replayedNoop: 0, requestsUsed: 0, cursorDate: schedule.cursorDate, cooldownUntil: recorded.cooldownUntil,
+            errorClass: recorded.effectiveErrorClass, errorMessage: "accounts-pod client is not configured", windows: [] };
+        }
+        try {
+          await this.assertAccountsBindingAuthorized({
+            tenantId: schedule.tenantId,
+            resourceId: schedule.resourceId,
+            connector: schedule.connector,
+            sourceResourceId: schedule.sourceResourceId,
+            credentialRef: schedule.credentialRef,
+          });
+        } catch (err) {
+          const retryable = !(err instanceof ForbiddenError);
+          const recorded = await this.recordBlockedOrFailedCoverage(
+            { ...schedule, cursorDate, consecutiveFailures }, leaseOwner, leaseMs, currentDay, currentDay,
+            retryable ? "failed" : "blocked", retryable ? "accounts_pod_unavailable" : "credential_scope_denied",
+            redactCollectorSecrets(err instanceof Error ? err.message : String(err)), retryable, getNow, getClockOffsetMs
+          );
+          return { scheduleId: schedule.scheduleId, tenantId: schedule.tenantId, resourceId: schedule.resourceId,
+            connector: schedule.connector, status: recorded.effectiveStatus, windowsProcessed: 0, inserted: 0,
+            replayedNoop: 0, requestsUsed: 0, cursorDate: schedule.cursorDate, cooldownUntil: recorded.cooldownUntil,
+            errorClass: recorded.effectiveErrorClass, errorMessage: "accounts-pod binding unavailable", windows: [] };
+        }
+      }
+
       // Ensure connector metric definitions exist idempotently before ingesting
       await this.ensureConnectorDefinitions(schedule.tenantId, schedule.connector, getNow());
 
@@ -1421,6 +1498,9 @@ export class MeasurementCollectorScheduler {
           leaseOwner,
           getNow,
           getClockOffsetMs,
+        };
+        const collectorCommitFence: CollectorLeaseFence = {
+          ...collectorLeaseFence,
           buildPostCommitStatements: (txNow: number, txClockOffset: number) => {
             if (collected.budgetLimited) {
               const nextResumeAt = nextUtcMidnightMs(txNow);
@@ -1510,7 +1590,7 @@ export class MeasurementCollectorScheduler {
         let winInserted = 0;
         let winReplayed = 0;
 
-        if (revisedObservations.length <= MAX_ATOMIC_OBS) {
+        if (revisedObservations.length <= COLLECTOR_COMMIT_CHUNK_OBS) {
           const group: AtomicIngestGroupInput = {
             resourceId: schedule.resourceId,
             source: collected.source,
@@ -1536,65 +1616,49 @@ export class MeasurementCollectorScheduler {
           const res = await this.service.ingestAtomicBatch(
             { tenantId: schedule.tenantId, groups: [group] },
             persistNow,
-            { collectorLeaseFence }
+            { collectorLeaseFence: collectorCommitFence }
           );
           winInserted = res.inserted;
           winReplayed = res.replayedNoop;
         } else {
-          const importId = `imp_${schedule.connector}_${runHash}_${persistNow}_${crypto.randomUUID().slice(0, 8)}`;
-          const STAGE_CHUNK_OBS = 500;
           let chunkIdx = 0;
-          try {
-            for (let offset = 0; offset < revisedObservations.length; offset += STAGE_CHUNK_OBS) {
-              // Renew lease while staging chunks so long multi-chunk imports remain valid and detect preemption early
-              await this.assertAndRenewLease(schedule.scheduleId, leaseOwner, getNow(), leaseMs, getClockOffsetMs());
-              const slice = revisedObservations.slice(offset, offset + STAGE_CHUNK_OBS);
-              const isLast = offset + STAGE_CHUNK_OBS >= revisedObservations.length;
-              const group: AtomicIngestGroupInput = {
-                resourceId: schedule.resourceId,
-                source: collected.source,
-                runId,
-                runIdempotencyKey: runIdem,
-                sourceResourceId: schedule.sourceResourceId,
-                windowStart: day,
-                windowEnd: day,
-                cursor: `chunk-${chunkIdx + 1}`,
-                runStatus: isLast && !collected.truncated ? "succeeded" : "partial",
-                evidence: collected.evidence,
-                observations: slice,
-                coverage: {
-                  status: isLast ? collected.coverageStatus : "partial",
-                  expectedCadenceSec: schedule.cadenceSec,
-                  expectedLagSec: schedule.expectedLagSec,
-                  sourceTotalText: collected.sourceTotalText,
-                  interpretedTotalText: collected.interpretedTotalText,
-                  discrepancyText: collected.discrepancyText,
-                  reconciliationStatus: isLast ? collected.reconciliationStatus : "partial",
-                  freshnessAt,
-                },
-              };
-              await this.service.stageImportChunk(
-                { tenantId: schedule.tenantId, importId, chunkIndex: chunkIdx, groups: [group] },
-                persistNow,
-                { callerId: `collector:${schedule.scheduleId}` }
-              );
-              chunkIdx += 1;
-            }
-            const commitRes = await this.service.commitStagedImport(
-              { tenantId: schedule.tenantId, importId, expectedChunks: chunkIdx },
+          for (let offset = 0; offset < revisedObservations.length; offset += COLLECTOR_COMMIT_CHUNK_OBS) {
+            // Each chunk is a separate lease-fenced D1 transaction. Cursor advancement
+            // remains below this loop, so a failed later chunk cannot advance the window.
+            await this.assertAndRenewLease(schedule.scheduleId, leaseOwner, getNow(), leaseMs, getClockOffsetMs());
+            const slice = revisedObservations.slice(offset, offset + COLLECTOR_COMMIT_CHUNK_OBS);
+            const isLast = offset + COLLECTOR_COMMIT_CHUNK_OBS >= revisedObservations.length;
+            const group: AtomicIngestGroupInput = {
+              resourceId: schedule.resourceId,
+              source: collected.source,
+              runId,
+              runIdempotencyKey: runIdem,
+              sourceResourceId: schedule.sourceResourceId,
+              windowStart: day,
+              windowEnd: day,
+              cursor: `chunk-${chunkIdx + 1}`,
+              runStatus: isLast && !collected.truncated ? "succeeded" : "partial",
+              evidence: collected.evidence,
+              observations: slice,
+              coverage: {
+                status: isLast ? collected.coverageStatus : "partial",
+                expectedCadenceSec: schedule.cadenceSec,
+                expectedLagSec: schedule.expectedLagSec,
+                sourceTotalText: collected.sourceTotalText,
+                interpretedTotalText: collected.interpretedTotalText,
+                discrepancyText: collected.discrepancyText,
+                reconciliationStatus: isLast ? collected.reconciliationStatus : "partial",
+                freshnessAt,
+              },
+            };
+            const commitRes = await this.service.ingestAtomicBatch(
+              { tenantId: schedule.tenantId, groups: [group] },
               persistNow,
-              { collectorLeaseFence }
+              { collectorLeaseFence: isLast ? collectorCommitFence : collectorLeaseFence }
             );
-            winInserted = commitRes.inserted;
-            winReplayed = commitRes.replayedNoop;
-          } catch (stageErr) {
-            // Clean up invisible staged chunks if lease was lost or commit aborted
-            try {
-              await this.service.abortStagedImport(schedule.tenantId, importId);
-            } catch {
-              // Best-effort cleanup of invisible staged chunks
-            }
-            throw stageErr;
+            winInserted += commitRes.inserted;
+            winReplayed += commitRes.replayedNoop;
+            chunkIdx += 1;
           }
         }
 
@@ -1854,7 +1918,7 @@ export class MeasurementCollectorScheduler {
     return outcomes;
   }
 
-  public async runDueSchedules(opts: { maxSchedules?: number; now?: number; nowFn?: () => number } = {}): Promise<CollectorRunOutcome[]> {
+  public async runDueSchedules(opts: { maxSchedules?: number; maxWindows?: number; now?: number; nowFn?: () => number } = {}): Promise<CollectorRunOutcome[]> {
     const queryNow = opts.nowFn ? opts.nowFn() : opts.now !== undefined ? opts.now : Date.now();
     const todayUtc = utcDateString(queryNow);
     const limit = Math.min(Math.max(opts.maxSchedules ?? 5, 1), 25);
@@ -1880,6 +1944,7 @@ export class MeasurementCollectorScheduler {
       try {
         outcomes.push(
           await this.executeSchedule(sched, {
+            maxWindows: opts.maxWindows,
             ...(opts.now !== undefined ? { now: opts.now } : {}),
             ...(opts.nowFn ? { nowFn: opts.nowFn } : {}),
           })
