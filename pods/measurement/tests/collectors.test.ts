@@ -412,6 +412,22 @@ test("accounts-pod scoped credentials require and honor the exact live binding",
   const unavailable = await unavailableScheduler.executeSchedule(schedule, { windowStart: "2026-11-12", windowEnd: "2026-11-12", force: true });
   assert.equal(unavailable.status, "failed");
   assert.equal(unavailable.errorClass, "accounts_pod_unavailable");
+
+  const emptyBindingClient = { fetchCollectorPlan: async () => ({
+    tenantId: "tenant-a", source: "service_binding" as const, totalAssets: 1,
+    bindings: [{ ...binding, credentialRef: "", assetId: "asset-alpha", canonicalName: "Alpha", accountId: "account-alpha", accountLabel: "Alpha", ownerEmail: null, connectionId: null, vaultBackendId: null, vaultDriver: null, vaultUri: null, connectionStatus: "active", hasOverlap: false, isCanonical: true }], overlaps: [],
+  }) };
+  await assert.rejects(() => new MeasurementCollectorScheduler(h.db, h.service, { collectorCredentialsRaw: credentials, accountsClient: emptyBindingClient as any }).upsertSchedule({
+    tenantId: "tenant-a", resourceId: binding.resourceId, connector: "bing_webmaster", sourceResourceId: binding.sourceResourceId, credentialRef: binding.credentialRef, zeroSpendConfirmed: true,
+  }), /does not authorize|non-empty credentialRef/);
+
+  const wildcardBindingClient = { fetchCollectorPlan: async () => ({
+    tenantId: "tenant-a", source: "service_binding" as const, totalAssets: 1,
+    bindings: [{ ...binding, resourceId: "*", assetId: "asset-alpha", canonicalName: "Alpha", accountId: "account-alpha", accountLabel: "Alpha", ownerEmail: null, connectionId: "bing:accounts", vaultBackendId: null, vaultDriver: null, vaultUri: null, connectionStatus: "active", hasOverlap: false, isCanonical: true }], overlaps: [],
+  }) };
+  await assert.rejects(() => new MeasurementCollectorScheduler(h.db, h.service, { collectorCredentialsRaw: credentials, accountsClient: wildcardBindingClient as any }).upsertSchedule({
+    tenantId: "tenant-a", resourceId: binding.resourceId, connector: "bing_webmaster", sourceResourceId: binding.sourceResourceId, credentialRef: binding.credentialRef, zeroSpendConfirmed: true,
+  }), /does not authorize/);
 });
 
 test("measurement schema upgrade restores revision lookup index and Bing accepts only the -1 position sentinel", async () => {
@@ -436,15 +452,15 @@ test("measurement schema upgrade restores revision lookup index and Bing accepts
   }
 });
 
-test("collector stages observations in sequential batches of at most 200", async () => {
+test("collector commits observations in sequential batches of at most 200", async () => {
   assert.match(readFileSync(join(here, "../src/worker.ts"), "utf8"), /runDueSchedules\(\{ maxSchedules: 5, maxWindows: 1 \}\)/);
   const queryRows = Array.from({ length: 251 }, (_, i) => ({ Date: "2026-11-10", Query: `query-${i}`, Clicks: i, Impressions: 100 + i, AvgImpressionPosition: 3 }));
   const h = await createHarness({ collectorCredentials: { "bing:alpha": { kind: "bing_api_key", tenantId: "tenant-a", allowedProperties: { "site:alpha.example": ["https://alpha.example/"] }, apiKey: syntheticToken("chunk") } }, fetchImpl: async (input) => new Response(JSON.stringify({ d: String(input).includes("GetQueryStats") ? queryRows : [{ Date: "2026-11-10", Clicks: 1, Impressions: 2, AvgImpressionPosition: 3 }] }), { status: 200 }) });
   const scheduler = new MeasurementCollectorScheduler(h.db, h.service, { collectorCredentialsRaw: h.env.COLLECTOR_CREDENTIALS, fetchImpl: h.env.COLLECTOR_FETCH });
   const schedule = await scheduler.upsertSchedule({ tenantId: "tenant-a", resourceId: "site:alpha.example", connector: "bing_webmaster", sourceResourceId: "https://alpha.example/", credentialRef: "bing:alpha", dimensions: ["query"], zeroSpendConfirmed: true }, Date.now());
-  const original = h.service.stageImportChunk.bind(h.service);
+  const original = h.service.ingestAtomicBatch.bind(h.service);
   const chunks: number[] = [];
-  (h.service as any).stageImportChunk = async (input: any, ...rest: any[]) => { chunks.push(input.groups[0].observations.length); return original(input, ...rest); };
+  (h.service as any).ingestAtomicBatch = async (input: any, ...rest: any[]) => { chunks.push(input.groups[0].observations.length); return original(input, ...rest); };
   const outcome = await scheduler.executeSchedule(schedule, { windowStart: "2026-11-10", windowEnd: "2026-11-10", force: true });
   assert.equal(outcome.status, "succeeded");
   assert.deepEqual(chunks, [200, 200, 200, 200, 200, 8]);

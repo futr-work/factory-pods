@@ -214,8 +214,14 @@ export class MeasurementCollectorScheduler {
     if (!credCheck.ok) {
       throw new ForbiddenError(credCheck.reason);
     }
-    if (credCheck.credential.scopeSource === "accounts_pod" && !this.opts.accountsClient) {
-      throw new ForbiddenError("accounts-pod credential scope requires a configured accounts-pod client");
+    if (credCheck.credential.scopeSource === "accounts_pod") {
+      await this.assertAccountsBindingAuthorized({
+        tenantId,
+        resourceId,
+        connector: raw.connector,
+        sourceResourceId,
+        credentialRef,
+      });
     }
 
     const cadenceSec = raw.cadenceSec ?? 86400;
@@ -362,6 +368,37 @@ export class MeasurementCollectorScheduler {
       .bind(scheduleId)
       .first<any>();
     return mapScheduleRow(updated);
+  }
+
+  private async assertAccountsBindingAuthorized(params: {
+    tenantId: string;
+    resourceId: string;
+    connector: CollectorConnector;
+    sourceResourceId: string;
+    credentialRef: string;
+  }): Promise<void> {
+    if (!params.credentialRef.trim()) {
+      throw new ForbiddenError("accounts-pod binding must specify a non-empty credentialRef");
+    }
+    if (!this.opts.accountsClient) {
+      throw new ForbiddenError("accounts-pod credential scope requires a configured accounts-pod client");
+    }
+    const plan = await this.opts.accountsClient.fetchCollectorPlan(params.tenantId, this.credentials);
+    const binding = plan.bindings.find(
+      (candidate) =>
+        candidate.resourceId === params.resourceId &&
+        candidate.connector === params.connector &&
+        candidate.sourceResourceId === params.sourceResourceId
+    );
+    if (
+      !binding ||
+      binding.resourceId === "*" ||
+      binding.sourceResourceId === "*" ||
+      !binding.credentialRef.trim() ||
+      binding.credentialRef !== params.credentialRef
+    ) {
+      throw new ForbiddenError("accounts-pod binding does not authorize this collector schedule");
+    }
   }
 
   public async getScheduleById(tenantId: string, scheduleId: string): Promise<CollectorScheduleRecord | null> {
@@ -1322,11 +1359,13 @@ export class MeasurementCollectorScheduler {
             errorClass: recorded.effectiveErrorClass, errorMessage: "accounts-pod client is not configured", windows: [] };
         }
         try {
-          const plan = await this.opts.accountsClient.fetchCollectorPlan(schedule.tenantId, this.credentials);
-          const binding = plan.bindings.find((b) => b.resourceId === schedule.resourceId && b.connector === schedule.connector && b.sourceResourceId === schedule.sourceResourceId);
-          if (!binding || (schedule.credentialRef && binding.credentialRef && binding.credentialRef !== schedule.credentialRef)) {
-            throw new ForbiddenError("accounts-pod binding does not authorize this collector schedule");
-          }
+          await this.assertAccountsBindingAuthorized({
+            tenantId: schedule.tenantId,
+            resourceId: schedule.resourceId,
+            connector: schedule.connector,
+            sourceResourceId: schedule.sourceResourceId,
+            credentialRef: schedule.credentialRef,
+          });
         } catch (err) {
           const retryable = !(err instanceof ForbiddenError);
           const recorded = await this.recordBlockedOrFailedCoverage(
@@ -1579,60 +1618,45 @@ export class MeasurementCollectorScheduler {
           winInserted = res.inserted;
           winReplayed = res.replayedNoop;
         } else {
-          const importId = `imp_${schedule.connector}_${runHash}_${persistNow}_${crypto.randomUUID().slice(0, 8)}`;
           const STAGE_CHUNK_OBS = 200;
           let chunkIdx = 0;
-          try {
-            for (let offset = 0; offset < revisedObservations.length; offset += STAGE_CHUNK_OBS) {
-              // Renew lease while staging chunks so long multi-chunk imports remain valid and detect preemption early
-              await this.assertAndRenewLease(schedule.scheduleId, leaseOwner, getNow(), leaseMs, getClockOffsetMs());
-              const slice = revisedObservations.slice(offset, offset + STAGE_CHUNK_OBS);
-              const isLast = offset + STAGE_CHUNK_OBS >= revisedObservations.length;
-              const group: AtomicIngestGroupInput = {
-                resourceId: schedule.resourceId,
-                source: collected.source,
-                runId,
-                runIdempotencyKey: runIdem,
-                sourceResourceId: schedule.sourceResourceId,
-                windowStart: day,
-                windowEnd: day,
-                cursor: `chunk-${chunkIdx + 1}`,
-                runStatus: isLast && !collected.truncated ? "succeeded" : "partial",
-                evidence: collected.evidence,
-                observations: slice,
-                coverage: {
-                  status: isLast ? collected.coverageStatus : "partial",
-                  expectedCadenceSec: schedule.cadenceSec,
-                  expectedLagSec: schedule.expectedLagSec,
-                  sourceTotalText: collected.sourceTotalText,
-                  interpretedTotalText: collected.interpretedTotalText,
-                  discrepancyText: collected.discrepancyText,
-                  reconciliationStatus: isLast ? collected.reconciliationStatus : "partial",
-                  freshnessAt,
-                },
-              };
-              await this.service.stageImportChunk(
-                { tenantId: schedule.tenantId, importId, chunkIndex: chunkIdx, groups: [group] },
-                persistNow,
-                { callerId: `collector:${schedule.scheduleId}` }
-              );
-              chunkIdx += 1;
-            }
-            const commitRes = await this.service.commitStagedImport(
-              { tenantId: schedule.tenantId, importId, expectedChunks: chunkIdx },
+          for (let offset = 0; offset < revisedObservations.length; offset += STAGE_CHUNK_OBS) {
+            // Each chunk is a separate lease-fenced D1 transaction. Cursor advancement
+            // remains below this loop, so a failed later chunk cannot advance the window.
+            await this.assertAndRenewLease(schedule.scheduleId, leaseOwner, getNow(), leaseMs, getClockOffsetMs());
+            const slice = revisedObservations.slice(offset, offset + STAGE_CHUNK_OBS);
+            const isLast = offset + STAGE_CHUNK_OBS >= revisedObservations.length;
+            const group: AtomicIngestGroupInput = {
+              resourceId: schedule.resourceId,
+              source: collected.source,
+              runId,
+              runIdempotencyKey: runIdem,
+              sourceResourceId: schedule.sourceResourceId,
+              windowStart: day,
+              windowEnd: day,
+              cursor: `chunk-${chunkIdx + 1}`,
+              runStatus: isLast && !collected.truncated ? "succeeded" : "partial",
+              evidence: collected.evidence,
+              observations: slice,
+              coverage: {
+                status: isLast ? collected.coverageStatus : "partial",
+                expectedCadenceSec: schedule.cadenceSec,
+                expectedLagSec: schedule.expectedLagSec,
+                sourceTotalText: collected.sourceTotalText,
+                interpretedTotalText: collected.interpretedTotalText,
+                discrepancyText: collected.discrepancyText,
+                reconciliationStatus: isLast ? collected.reconciliationStatus : "partial",
+                freshnessAt,
+              },
+            };
+            const commitRes = await this.service.ingestAtomicBatch(
+              { tenantId: schedule.tenantId, groups: [group] },
               persistNow,
               { collectorLeaseFence }
             );
-            winInserted = commitRes.inserted;
-            winReplayed = commitRes.replayedNoop;
-          } catch (stageErr) {
-            // Clean up invisible staged chunks if lease was lost or commit aborted
-            try {
-              await this.service.abortStagedImport(schedule.tenantId, importId);
-            } catch {
-              // Best-effort cleanup of invisible staged chunks
-            }
-            throw stageErr;
+            winInserted += commitRes.inserted;
+            winReplayed += commitRes.replayedNoop;
+            chunkIdx += 1;
           }
         }
 
