@@ -38,7 +38,7 @@ const VALID_CONNECTORS = new Set<CollectorConnector>(["gsc", "bing_webmaster"]);
 const MAX_BACKFILL_WINDOWS_PER_CALL = 31;
 const BASE_RETRY_COOLDOWN_SEC = 300;
 const SCHEDULE_LEASE_MS = 5 * 60 * 1000;
-const MAX_ATOMIC_OBS = 1000;
+const COLLECTOR_COMMIT_CHUNK_OBS = 200;
 
 export class ScheduleLeaseLostError extends Error {
   constructor(message = "Schedule execution lease expired or was preempted") {
@@ -1498,6 +1498,9 @@ export class MeasurementCollectorScheduler {
           leaseOwner,
           getNow,
           getClockOffsetMs,
+        };
+        const collectorCommitFence: CollectorLeaseFence = {
+          ...collectorLeaseFence,
           buildPostCommitStatements: (txNow: number, txClockOffset: number) => {
             if (collected.budgetLimited) {
               const nextResumeAt = nextUtcMidnightMs(txNow);
@@ -1587,7 +1590,7 @@ export class MeasurementCollectorScheduler {
         let winInserted = 0;
         let winReplayed = 0;
 
-        if (revisedObservations.length <= MAX_ATOMIC_OBS) {
+        if (revisedObservations.length <= COLLECTOR_COMMIT_CHUNK_OBS) {
           const group: AtomicIngestGroupInput = {
             resourceId: schedule.resourceId,
             source: collected.source,
@@ -1613,19 +1616,18 @@ export class MeasurementCollectorScheduler {
           const res = await this.service.ingestAtomicBatch(
             { tenantId: schedule.tenantId, groups: [group] },
             persistNow,
-            { collectorLeaseFence }
+            { collectorLeaseFence: collectorCommitFence }
           );
           winInserted = res.inserted;
           winReplayed = res.replayedNoop;
         } else {
-          const STAGE_CHUNK_OBS = 200;
           let chunkIdx = 0;
-          for (let offset = 0; offset < revisedObservations.length; offset += STAGE_CHUNK_OBS) {
+          for (let offset = 0; offset < revisedObservations.length; offset += COLLECTOR_COMMIT_CHUNK_OBS) {
             // Each chunk is a separate lease-fenced D1 transaction. Cursor advancement
             // remains below this loop, so a failed later chunk cannot advance the window.
             await this.assertAndRenewLease(schedule.scheduleId, leaseOwner, getNow(), leaseMs, getClockOffsetMs());
-            const slice = revisedObservations.slice(offset, offset + STAGE_CHUNK_OBS);
-            const isLast = offset + STAGE_CHUNK_OBS >= revisedObservations.length;
+            const slice = revisedObservations.slice(offset, offset + COLLECTOR_COMMIT_CHUNK_OBS);
+            const isLast = offset + COLLECTOR_COMMIT_CHUNK_OBS >= revisedObservations.length;
             const group: AtomicIngestGroupInput = {
               resourceId: schedule.resourceId,
               source: collected.source,
@@ -1652,7 +1654,7 @@ export class MeasurementCollectorScheduler {
             const commitRes = await this.service.ingestAtomicBatch(
               { tenantId: schedule.tenantId, groups: [group] },
               persistNow,
-              { collectorLeaseFence }
+              { collectorLeaseFence: isLast ? collectorCommitFence : collectorLeaseFence }
             );
             winInserted += commitRes.inserted;
             winReplayed += commitRes.replayedNoop;

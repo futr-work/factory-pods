@@ -454,7 +454,7 @@ test("measurement schema upgrade restores revision lookup index and Bing accepts
 
 test("collector commits observations in sequential batches of at most 200", async () => {
   assert.match(readFileSync(join(here, "../src/worker.ts"), "utf8"), /runDueSchedules\(\{ maxSchedules: 5, maxWindows: 1 \}\)/);
-  const queryRows = Array.from({ length: 251 }, (_, i) => ({ Date: "2026-11-10", Query: `query-${i}`, Clicks: i, Impressions: 100 + i, AvgImpressionPosition: 3 }));
+  const queryRows = Array.from({ length: 150 }, (_, i) => ({ Date: "2026-11-10", Query: `query-${i}`, Clicks: i, Impressions: 100 + i, AvgImpressionPosition: 3 }));
   const h = await createHarness({ collectorCredentials: { "bing:alpha": { kind: "bing_api_key", tenantId: "tenant-a", allowedProperties: { "site:alpha.example": ["https://alpha.example/"] }, apiKey: syntheticToken("chunk") } }, fetchImpl: async (input) => new Response(JSON.stringify({ d: String(input).includes("GetQueryStats") ? queryRows : [{ Date: "2026-11-10", Clicks: 1, Impressions: 2, AvgImpressionPosition: 3 }] }), { status: 200 }) });
   const scheduler = new MeasurementCollectorScheduler(h.db, h.service, { collectorCredentialsRaw: h.env.COLLECTOR_CREDENTIALS, fetchImpl: h.env.COLLECTOR_FETCH });
   const schedule = await scheduler.upsertSchedule({ tenantId: "tenant-a", resourceId: "site:alpha.example", connector: "bing_webmaster", sourceResourceId: "https://alpha.example/", credentialRef: "bing:alpha", dimensions: ["query"], zeroSpendConfirmed: true }, Date.now());
@@ -463,8 +463,24 @@ test("collector commits observations in sequential batches of at most 200", asyn
   (h.service as any).ingestAtomicBatch = async (input: any, ...rest: any[]) => { chunks.push(input.groups[0].observations.length); return original(input, ...rest); };
   const outcome = await scheduler.executeSchedule(schedule, { windowStart: "2026-11-10", windowEnd: "2026-11-10", force: true });
   assert.equal(outcome.status, "succeeded");
-  assert.deepEqual(chunks, [200, 200, 200, 200, 200, 8]);
+  assert.deepEqual(chunks, [200, 200, 200, 4]);
   assert.equal(outcome.cursorDate, "2026-11-10");
+});
+
+test("collector does not advance cursor when the second 200-observation chunk fails", async () => {
+  const queryRows = Array.from({ length: 162 }, (_, i) => ({ Date: "2026-11-10", Query: `query-${i}`, Clicks: i, Impressions: 100 + i, AvgImpressionPosition: 3 }));
+  const h = await createHarness({ collectorCredentials: { "bing:alpha": { kind: "bing_api_key", tenantId: "tenant-a", allowedProperties: { "site:alpha.example": ["https://alpha.example/"] }, apiKey: syntheticToken("chunk-failure") } }, fetchImpl: async (input) => new Response(JSON.stringify({ d: String(input).includes("GetQueryStats") ? queryRows : [{ Date: "2026-11-10", Clicks: 1, Impressions: 2, AvgImpressionPosition: 3 }] }), { status: 200 }) });
+  const scheduler = new MeasurementCollectorScheduler(h.db, h.service, { collectorCredentialsRaw: h.env.COLLECTOR_CREDENTIALS, fetchImpl: h.env.COLLECTOR_FETCH });
+  const schedule = await scheduler.upsertSchedule({ tenantId: "tenant-a", resourceId: "site:alpha.example", connector: "bing_webmaster", sourceResourceId: "https://alpha.example/", credentialRef: "bing:alpha", dimensions: ["query"], zeroSpendConfirmed: true }, Date.now());
+  const original = h.service.ingestAtomicBatch.bind(h.service);
+  (h.service as any).ingestAtomicBatch = async (input: any, ...rest: any[]) => {
+    if (input.groups[0].cursor === "chunk-2") throw new Error("synthetic chunk failure");
+    return original(input, ...rest);
+  };
+  const outcome = await scheduler.executeSchedule(schedule, { windowStart: "2026-11-10", windowEnd: "2026-11-10", force: true });
+  assert.equal(outcome.status, "failed");
+  const row = await h.db.prepare("SELECT cursor_date FROM ms_collector_schedules WHERE schedule_id = ?").bind(schedule.scheduleId).first<any>();
+  assert.equal(row?.cursor_date, null);
 });
 
 test("Authoritative provider-property isolation, zero-spend fail-closed guard, quota/retry exhaustion, and pre-DB auth", async () => {
