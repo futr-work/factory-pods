@@ -1045,3 +1045,13 @@ test("only the opted-in caller yields on a daily denial; transient 429s still us
     assert.deepEqual(p.calls.map(c=>c.body.model), expected === 429 ? ["primary"] : ["primary","alternate"]);
   }
 });
+
+describe("admin and client tokens over Basic auth", () => {
+  test("a cross-site form cannot use a cached admin or client password", () => {
+    const post = (path: string, secret: string, headers: Record<string, string>) =>
+      new Request(`https://gov.test${path}`, { method: "POST", headers: { Authorization: `Basic ${btoa(`op:${secret}`)}`, ...headers }, body: "{}" });
+    assert.equal(authGate(post("/api/governor/quotas", "admin-secret", { Origin: "https://evil.test", "Content-Type": "text/plain" }), ENV)!.status, 403);
+    assert.equal(authGate(post("/v1/chat/completions", "client-secret", { "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json" }), ENV)!.status, 403);
+    assert.equal(authGate(post("/api/governor/quotas", "admin-secret", { "Content-Type": "application/json" }), ENV), null);
+  });
+});

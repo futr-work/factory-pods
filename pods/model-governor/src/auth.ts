@@ -11,7 +11,7 @@
 // Fails closed: without FACTORY_HUB_TOKEN only /health is served (plus client routes if GOVERNOR_CLIENT_TOKEN is set);
 // without GOVERNOR_ADMIN_TOKEN no admin route is.
 
-import { authGate as baseAuthGate, presentedSecret, timingSafeEqual } from "@futr-work/pod-kernel/auth";
+import { authGate as baseAuthGate, presentedSecret, rejectCrossSiteBasicWrite, timingSafeEqual } from "@futr-work/pod-kernel/auth";
 
 export interface GovAuthEnv {
   FACTORY_HUB_TOKEN?: string;
@@ -52,6 +52,8 @@ export function isPrivateLedgerRoute(path: string): boolean {
 }
 
 export function authGate(request: Request, env: GovAuthEnv): Response | null {
+  const crossSite = rejectCrossSiteBasicWrite(request);
+  if (crossSite) return crossSite;
   const url = new URL(request.url);
   const evidenceRoute = isPrivateLedgerRoute(url.pathname);
   if (evidenceRoute || isAdminRoute(request.method, url.pathname)) {

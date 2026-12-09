@@ -70,10 +70,75 @@ export function presentedSecret(header: string | null): string | null {
   return null;
 }
 
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+const JSON_CONTENT_TYPE = /^application\/(?:[\w.+-]+\+)?json\s*(?:;|$)/i;
+
+/**
+ * Browsers resend a cached Basic-auth password on any request to the pod's origin, including a form
+ * that another site submits. A Basic-authenticated write must therefore come from the pod's own origin
+ * and carry a JSON body type, which an HTML form cannot send. Bearer credentials are only ever attached
+ * by script and need a CORS preflight, so they are left alone.
+ */
+export function rejectCrossSiteBasicWrite(request: Request): Response | null {
+  if (SAFE_METHODS.has(request.method.toUpperCase())) return null;
+  const scheme = request.headers.get("Authorization")?.trim().split(/\s+/, 1)[0]?.toLowerCase();
+  if (scheme !== "basic") return null;
+
+  const fetchSite = request.headers.get("Sec-Fetch-Site");
+  const origin = request.headers.get("Origin");
+  const crossSite =
+    (fetchSite !== null && fetchSite !== "same-origin" && fetchSite !== "none") ||
+    (origin !== null && origin !== new URL(request.url).origin);
+  if (crossSite) {
+    return new Response(JSON.stringify({ error: "cross-site request refused" }), {
+      status: 403,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  const contentType = request.headers.get("Content-Type");
+  if (contentType !== null && !JSON_CONTENT_TYPE.test(contentType)) {
+    return new Response(JSON.stringify({ error: "request body must be application/json" }), {
+      status: 415,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+  return null;
+}
+
+/**
+ * Headers for an HTML cockpit page. Only a `<script nonce="...">` carrying `nonce` may run, so markup
+ * that slips into the page cannot execute.
+ */
+export function cockpitSecurityHeaders(nonce: string): Record<string, string> {
+  return {
+    "Content-Security-Policy": [
+      "default-src 'none'",
+      `script-src 'nonce-${nonce}'`,
+      "style-src 'unsafe-inline'",
+      "img-src data:",
+      "connect-src 'self'",
+      "base-uri 'none'",
+      "form-action 'self'",
+      "frame-ancestors 'none'",
+    ].join("; "),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+  };
+}
+
+/** A fresh value for `cockpitSecurityHeaders` and the page's script tag. Use one per response. */
+export function newCspNonce(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return btoa(String.fromCharCode(...bytes));
+}
+
 /** Returns a rejection Response, or null if the request may proceed. `realm` names the Basic-auth challenge. */
 export function authGate(request: Request, env: PodAuthEnv, realm = "factory-pod"): Response | null {
   const url = new URL(request.url);
   if (url.pathname === "/health") return null;
+  const crossSite = rejectCrossSiteBasicWrite(request);
+  if (crossSite) return crossSite;
   const secret = presentedSecret(request.headers.get("Authorization"));
   if (env.FACTORY_HUB_TOKEN && secret !== null && timingSafeEqual(secret, env.FACTORY_HUB_TOKEN)) return null;
   return new Response(JSON.stringify({ error: "unauthorized" }), {
@@ -146,6 +211,7 @@ export async function resolveScopedCaller(
   configuredCallers: readonly ScopedCallerConfig[]
 ): Promise<ResolvedCaller | null> {
   if (!configuredCallers || configuredCallers.length === 0) return null;
+  if (rejectCrossSiteBasicWrite(request)) return null;
   const secret = presentedSecret(request.headers.get("Authorization"));
   if (!secret) return null;
   const presentedHash = await sha256Hex(secret);
