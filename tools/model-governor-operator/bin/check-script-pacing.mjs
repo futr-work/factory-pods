@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 
 const paddingSeconds = 0.18; // Director reserves 130 ms of placement room and 50 ms for fitting.
 const speedLimit = 1.25;
-const usage = 'Usage: node bin/check-script-pacing.mjs shots.json timings.json';
+const usage = 'Usage: node tools/model-governor-operator/bin/check-script-pacing.mjs shots.json timings.json';
 
 function readArray(path) {
   const value = JSON.parse(readFileSync(path, 'utf8'));

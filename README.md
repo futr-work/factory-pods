@@ -10,9 +10,19 @@
 
 > **Autonomous edge workers with durable state, a shared auth gate, and an MCP interface, deployed to Cloudflare with no servers to run.**
 
-Factory Pods is Futr Work’s open-source TypeScript toolkit for building workers on Cloudflare. Start with a reference pod, run it locally, and deploy it to your own account. Each pod keeps its own state in D1.
+Factory Pods is Futr Work’s open-source TypeScript toolkit for building workers on Cloudflare. Start with a
+reference pod, run it locally, and deploy it to your own account. Each pod keeps its own state in D1.
 
-[Explore the managed business pods](https://futr.work/pods) · [View self-hosting instructions](docs/self-hosting.md)
+**What this repository ships:** six runnable reference templates (`starter`, `model-governor`, `sentinel-radar`,
+`authority-seo`, `measurement`, `accounts`), the `@futr-work/pod-kernel` runtime, and the `create-factory-pod`
+scaffolder. Everything here is MIT-licensed source you run yourself.
+
+**What it does not ship:** the twelve hosted business products (voice receptionist, missed-call text-back, review
+booster, and so on) described at [futr.work/pods](https://futr.work/pods). Those are operated services built on this
+toolkit, not pod sources in this repository. The reference templates are infrastructure examples; they are not
+drop-in copies of the hosted products.
+
+[View the hosted pod catalog](https://futr.work/pods) · [View self-hosting instructions](docs/self-hosting.md)
 
 ---
 
@@ -163,21 +173,32 @@ factory-pods/
 │                                  #   plus the auth gate and Tincan mesh clients every pod imports
 │   └── create-factory-pod/        # @futr-work/create-factory-pod: the CLI scaffolder
 ├── pods/                          # Reference pods (see table above)
-├── tests/                         # Repository checks: pod.toml manifests, public hygiene
+├── tools/                         # Operator-only tooling; never copied into a scaffolded pod
+├── tests/                         # Repository checks: manifests, packaging, public hygiene
 ├── docs/
 │   ├── architecture.md            # Why edge pods beat browser bots
 │   ├── pod-contract.md            # MCP 2026-07-28 specification
 │   └── self-hosting.md            # Self-hosting on Cloudflare
 ```
 
+`pods/*` is a copy source. The CLI scaffolder and `bundle-templates.js` share one filter in
+`packages/create-factory-pod/bin/template-filter.js`; the four pods that ship a `bin/scaffold.js` (`starter`,
+`model-governor`, `sentinel-radar`, `authority-seo`) apply the same exclusion rules from their own copy.
+Operator-local state therefore never travels with a template: env files, local database files, build output,
+installed dependencies and VCS metadata, while `.env.example` and `.dev.vars.example` ship as documentation.
+Anything operator-specific belongs in `tools/`, never in a pod.
+
 ### Running Tests Across All Pods
 
 ```bash
 npm install
-npm test
+npm test          # every workspace package and pod
+npm run test:root # repository checks: pod.toml manifests and packaging
+npm run test:tools
 ```
 
-Runs every package's and pod's tests plus the `pod.toml` manifest checks. Tests are hermetic: they never contact a live hub or any external endpoint.
+Tests are hermetic: they never contact a live hub or any external endpoint. `test:tools` covers the operator
+scripts under `tools/`, which need Python 3.9+ on PATH.
 
 ---
 
@@ -188,6 +209,8 @@ Every push and pull request runs, and must pass:
 - **gitleaks** over the full history, failing the build on any finding.
 - **Public hygiene** (`npm run check:public`): no absolute home paths, personal handles, tailnet hostnames, Cloudflare account subdomains or real D1 database ids in tracked files.
 - **Build, type check and tests** for every package and pod.
+- **Packaging** (`npm run test:root`): scaffolding and tarball bundling never carry operator-local env files, local database files or build output. The probes build their fixture from tracked files, so untracked state in a checkout cannot influence the result.
+- **Operator tooling** (`npm run test:tools`): the scripts under `tools/` keep passing offline.
 - **Quickstart end to end**: packs the kernel and scaffolder, scaffolds a pod in an empty directory, installs it from the packed tarballs, type-checks and tests it.
 
 ---

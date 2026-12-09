@@ -1,9 +1,9 @@
 # Domain Scout deliverable recovery
 
-Run from the pod directory with Python 3.9+ on macOS or Linux. The command reads two existing snapshots; it does not scrape listings, install schedules or change agent settings. Supply a fresh run directory and the original stable task reference. Keep its trusted HTTPS governor origin and credentials local.
+Run from the repository root with Python 3.9+ on macOS or Linux. The command reads two existing snapshots; it does not scrape listings, install schedules or change agent settings. Supply a fresh run directory and the original stable task reference. Keep its trusted HTTPS governor origin and credentials local.
 
 ```sh
-python3 bin/run-domain-extraction.py \
+python3 tools/model-governor-operator/bin/run-domain-extraction.py \
   --source-a source-a.csv --source-b source-b.csv \
   --task-ref domain-scout:my-snapshot --out ./extraction-run \
   --origin "$GOVERNOR_ORIGIN" --caller "$FREE_CALLER" \
@@ -25,7 +25,7 @@ A nonempty result is retained byte-for-byte in each attempt's `inventory.csv`. T
 If Claude reports an exhausted quota window, pass its next reset as an offset-aware ISO timestamp with `--oauth-not-before` on the original run. A verified primary failure before that time records `deferred_quota`, the D1 receipt, and zero OAuth invocations. After the reset, resume that directory once:
 
 ```sh
-python3 bin/run-domain-extraction.py --resume-oauth ./extraction-run
+python3 tools/model-governor-operator/bin/run-domain-extraction.py --resume-oauth ./extraction-run
 ```
 
 An early resume returns the deferred status. A due resume verifies the frozen inputs, rubric and prior receipt before claiming the single native attempt. The runner includes the quota wait in end-to-end elapsed time. Native failure receipts retain a recognized error category and a structured provider reset time when available.

@@ -1,9 +1,9 @@
 # Director narration pacing
 
-Before rendering, measure each spoken line using the production voice and its normal synthesis pace. Record the duration after trimming leading/trailing silence and before speed fitting. Run the gate from the pod directory:
+Before rendering, measure each spoken line using the production voice and its normal synthesis pace. Record the duration after trimming leading/trailing silence and before speed fitting. Run the gate from the repository root:
 
 ```sh
-node bin/check-script-pacing.mjs shots.json timings.json
+node tools/model-governor-operator/bin/check-script-pacing.mjs shots.json timings.json
 ```
 
 The shot manifest is the complete ordered timeline. Gaps are allowed; a deliberately silent shot has an empty `vo`. Times and durations are seconds.
