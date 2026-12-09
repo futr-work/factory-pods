@@ -11,6 +11,7 @@ import { MeasurementCollectorScheduler } from "../src/collectors/scheduler.js";
 import { collectBingWindow, parseBingDateToUtc, BING_SOURCE } from "../src/collectors/bing.js";
 import {
   fetchBoundedProviderText,
+  collectGscWindow,
   GSC_SOURCE,
   ProviderResponseLimitError,
   type FetchLike,
@@ -144,12 +145,13 @@ test("GSC service-account collector collects two comparable periods, detects tru
           { status: 200 }
         );
       }
-      // Return maxRowsPerWindow=2 rows to prove truncation detection
+      // Return more than maxRowsPerWindow=2 rows to prove truncation detection
       return new Response(
         JSON.stringify({
           rows: [
             { keys: ["2026-11-10", "https://alpha.example/", "alpha query", "usa", "desktop"], clicks: 10, impressions: 200, ctr: 0.05, position: 4.0 },
             { keys: ["2026-11-10", "https://alpha.example/zero", "zero query", "usa", "mobile"], clicks: 0, impressions: 0, ctr: 0, position: 0 },
+            { keys: ["2026-11-10", "https://alpha.example/extra", "extra query", "usa", "desktop"], clicks: 1, impressions: 1, ctr: 1, position: 1 },
           ],
         }),
         { status: 200 }
@@ -257,6 +259,59 @@ test("GSC service-account collector collects two comparable periods, detects tru
   assert.equal(run2.status, 200);
   assert.equal(run2.json.outcomes[0].inserted, 0);
   assert.equal(run2.json.outcomes[0].replayedNoop, outcome1.inserted);
+});
+
+test("GSC breakdown pagination fetches all pages with deterministic evidence", async () => {
+  const rows = Array.from({ length: 2050 }, (_, i) => ({
+    keys: ["2026-11-10", `https://page-${i}.example/`, `query-${i}`, "usa", "desktop"],
+    clicks: 1,
+    impressions: 2,
+    ctr: 0.5,
+    position: 1,
+  }));
+  const credential = {
+    kind: "gsc_oauth_refresh" as const,
+    tenantId: "tenant-a",
+    allowedProperties: { "site:alpha.example": ["sc-domain:alpha.example"] },
+    clientId: "client-id",
+    clientSecret: "client-secret",
+    refreshToken: "refresh-token",
+  };
+  const fetchImpl: FetchLike = async (input, init) => {
+    if (String(input) === "https://oauth2.googleapis.com/token") {
+      return new Response(JSON.stringify({ access_token: "access-token" }), { status: 200 });
+    }
+    const body = JSON.parse(String(init?.body || "{}"));
+    if (body.dimensions.length === 1) {
+      return new Response(JSON.stringify({ rows: [{ keys: ["2026-11-10"], clicks: 2050, impressions: 4100, ctr: 0.5, position: 1 }] }), { status: 200 });
+    }
+    const start = Number(body.startRow || 0);
+    const limit = Number(body.rowLimit);
+    return new Response(JSON.stringify({ rows: rows.slice(start, start + limit) }), { status: 200 });
+  };
+  const collect = () =>
+    collectGscWindow({
+      tenantId: "tenant-a",
+      resourceId: "site:alpha.example",
+      siteUrl: "sc-domain:alpha.example",
+      windowStart: "2026-11-10",
+      windowEnd: "2026-11-10",
+      dimensions: ["date", "page", "query", "country", "device"],
+      searchType: "web",
+      maxRowsPerWindow: 2500,
+      reserveRequest: async () => true,
+      credential,
+      secretsToRedact: [],
+      fetchImpl,
+      now: Date.parse("2026-11-11T00:00:00Z"),
+    });
+  const first = await collect();
+  const second = await collect();
+  if (!first.ok || !second.ok) throw new Error("expected successful GSC collection");
+  assert.equal(first.requestsUsed, 4);
+  assert.equal(first.truncated, false);
+  assert.equal(first.observations.length, 8204);
+  assert.equal(first.evidence.sha256, second.ok ? second.evidence.sha256 : "");
 });
 
 test("Bing Webmaster collector separates metrics/source from GSC, parses strict dates, redacts API key, and handles missing dimensions", async () => {
