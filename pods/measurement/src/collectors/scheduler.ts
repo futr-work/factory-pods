@@ -37,6 +37,7 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const VALID_CONNECTORS = new Set<CollectorConnector>(["gsc", "bing_webmaster"]);
 const MAX_BACKFILL_WINDOWS_PER_CALL = 31;
 const BASE_RETRY_COOLDOWN_SEC = 300;
+const BACKLOG_CATCHUP_COOLDOWN_SEC = 300;
 const SCHEDULE_LEASE_MS = 5 * 60 * 1000;
 const COLLECTOR_COMMIT_CHUNK_OBS = 200;
 
@@ -1542,6 +1543,12 @@ export class MeasurementCollectorScheduler {
                   ),
               ];
             }
+            const txEligibleDate = utcDateString(txNow - schedule.expectedLagSec * 1000);
+            const effectiveCursorAfter = cursorDate === null || day > cursorDate ? day : cursorDate;
+            const nextRunAt =
+              effectiveCursorAfter < txEligibleDate
+                ? txNow + Math.min(schedule.cadenceSec, BACKLOG_CATCHUP_COOLDOWN_SEC) * 1000
+                : txNow + schedule.cadenceSec * 1000;
             return [
               this.db
                 .prepare(
@@ -1571,7 +1578,7 @@ export class MeasurementCollectorScheduler {
                   txNow,
                   winStatus,
                   txNow,
-                  txNow + schedule.cadenceSec * 1000,
+                  nextRunAt,
                   winStatus,
                   txNow,
                   txClockOffset,

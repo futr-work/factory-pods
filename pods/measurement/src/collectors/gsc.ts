@@ -16,6 +16,7 @@ export const GSC_READONLY_SCOPE = "https://www.googleapis.com/auth/webmasters.re
 const DEFAULT_GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token";
 const GSC_API_ORIGIN = "https://searchconsole.googleapis.com";
 export const MAX_PROVIDER_RESPONSE_BYTES = 8 * 1024 * 1024;
+export const GSC_BREAKDOWN_PAGE_SIZE = 1000;
 export const DEFAULT_PROVIDER_TIMEOUT_MS = 15_000;
 
 export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
@@ -482,6 +483,16 @@ interface GscApiRow {
   position?: number;
 }
 
+interface GscSearchAnalyticsRequest {
+  startDate: string;
+  endDate: string;
+  dimensions: string[];
+  type: string;
+  rowLimit: number;
+  startRow?: number;
+  dataState: "final";
+}
+
 const VALID_GSC_DIMENSIONS = new Set(["date", "page", "query", "country", "device"]);
 const VALID_GSC_SEARCH_TYPES = new Set(["web", "image", "video", "news", "discover", "googleNews"]);
 
@@ -625,7 +636,7 @@ export async function collectGscWindow(params: {
   const queryUrl = `${GSC_API_ORIGIN}/webmasters/v3/sites/${encodeURIComponent(params.siteUrl)}/searchAnalytics/query`;
 
   const runQuery = async (
-    body: Record<string, any>,
+    body: GscSearchAnalyticsRequest,
     expectedDimCount: number
   ): Promise<
     | { ok: true; rows: GscApiRow[]; rawBody: string }
@@ -743,14 +754,22 @@ export async function collectGscWindow(params: {
 
   // 2. Dimensional breakdown query when requested and atomic quota reservation succeeds
   let dimRows: GscApiRow[] = [];
-  let dimRawBody: string | null = null;
+  const dimPageBodies: string[] = [];
   let truncated = false;
   let budgetLimited = false;
   const dimQueryDimensions = ["date", ...extraDims];
 
   if (extraDims.length > 0) {
-    const dimReserved = await params.reserveRequest();
-    if (dimReserved) {
+    let startRow = 0;
+    while (dimRows.length < params.maxRowsPerWindow) {
+      const remaining = params.maxRowsPerWindow - dimRows.length;
+      const pageLimit = remaining < GSC_BREAKDOWN_PAGE_SIZE ? Math.min(remaining + 1, 25000) : GSC_BREAKDOWN_PAGE_SIZE;
+      const dimReserved = await params.reserveRequest();
+      if (!dimReserved) {
+        budgetLimited = true;
+        truncated = true;
+        break;
+      }
       requestsUsed += 1;
       const dimRes = await runQuery(
         {
@@ -758,7 +777,8 @@ export async function collectGscWindow(params: {
           endDate: params.windowEnd,
           dimensions: dimQueryDimensions,
           type: searchType,
-          rowLimit: Math.min(params.maxRowsPerWindow, 500),
+          rowLimit: pageLimit,
+          startRow,
           dataState: "final",
         },
         dimQueryDimensions.length
@@ -766,19 +786,47 @@ export async function collectGscWindow(params: {
       if (!dimRes.ok) {
         return { ...dimRes, requestsUsed };
       }
-      dimRows = dimRes.rows;
-      dimRawBody = dimRes.rawBody;
-      if (dimRows.length >= Math.min(params.maxRowsPerWindow, 500)) {
+      dimPageBodies.push(dimRes.rawBody);
+      if (dimRes.rows.length === 0) break;
+      if (dimRes.rows.length > remaining) {
+        dimRows.push(...dimRes.rows.slice(0, remaining));
         truncated = true;
+        break;
       }
-    } else {
-      budgetLimited = true;
-      truncated = true;
+      dimRows.push(...dimRes.rows);
+      startRow += dimRes.rows.length;
+      if (dimRes.rows.length < pageLimit) break;
+
+      if (dimRows.length === params.maxRowsPerWindow && dimRes.rows.length === pageLimit) {
+        const probeReserved = await params.reserveRequest();
+        if (!probeReserved) {
+          budgetLimited = true;
+          truncated = true;
+          break;
+        }
+        requestsUsed += 1;
+        const probe = await runQuery(
+          {
+            startDate: params.windowStart,
+            endDate: params.windowEnd,
+            dimensions: dimQueryDimensions,
+            type: searchType,
+            rowLimit: 1,
+            startRow,
+            dataState: "final",
+          },
+          dimQueryDimensions.length
+        );
+        if (!probe.ok) return { ...probe, requestsUsed };
+        dimPageBodies.push(probe.rawBody);
+        truncated = probe.rows.length > 0;
+        break;
+      }
     }
   }
 
   // Finalize slice & truncation BEFORE hashing evidence identity so config/row-limit changes produce a new revision cleanly
-  const maxDimObservations = Math.min(dimRows.length, Math.min(params.maxRowsPerWindow, 500));
+  const maxDimObservations = dimRows.length;
   if (dimRows.length > maxDimObservations) {
     truncated = true;
   }
@@ -798,13 +846,20 @@ export async function collectGscWindow(params: {
     truncated,
     budgetLimited,
     totalsBodySha256: await sha256Hex(totalsRes.rawBody),
-    dimBodySha256: dimRawBody !== null ? await sha256Hex(dimRawBody) : null,
+    dimPageSha256s: await Promise.all(dimPageBodies.map((body) => sha256Hex(body))),
+    dimPagesFetched: dimPageBodies.length,
+    dimBodySha256:
+      dimPageBodies.length === 0
+        ? null
+        : dimPageBodies.length === 1
+          ? await sha256Hex(dimPageBodies[0])
+          : await sha256Hex((await Promise.all(dimPageBodies.map((body) => sha256Hex(body)))).join("")),
   });
   const evidenceDigest = await sha256Hex(evidencePayload);
   const evidenceId = `ev_gsc_${(await sha256Hex(`${params.tenantId}|${params.resourceId}|${params.windowStart}|${params.windowEnd}|${evidenceDigest}`)).slice(0, 32)}`;
   const rawByteSize =
     new TextEncoder().encode(totalsRes.rawBody).byteLength +
-    (dimRawBody !== null ? new TextEncoder().encode(dimRawBody).byteLength : 0);
+    dimPageBodies.reduce((sum, body) => sum + new TextEncoder().encode(body).byteLength, 0);
 
   const evidence: EvidenceInput = {
     evidenceId,
