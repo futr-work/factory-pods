@@ -186,3 +186,20 @@ describe("Factory Pod Template Test Suite", () => {
     );
   });
 });
+
+describe("cockpit renders caller-supplied task fields as text", () => {
+  test("a hostile taskId or status cannot add markup, and only the nonced script runs", () => {
+    const config = loadPodConfig();
+    const payload = '<img src=x onerror=alert(1)>';
+    const tasks = [
+      { id: 1, taskId: payload, topic: "t", source: "api", spec: {}, status: payload, retryCount: 0, maxRetries: 3, createdAt: 0, updatedAt: 0 },
+      { id: 2, taskId: 42, topic: "t", source: "api", spec: {}, status: "completed", retryCount: 0, maxRetries: 3, createdAt: 0, updatedAt: 0 },
+    ] as any;
+    const html = renderPodUiHtml(config, tasks, [], null, "n0nce");
+    assert.ok(!html.includes(payload), "payload is escaped");
+    assert.ok(html.includes("&lt;img src=x onerror=alert(1)&gt;"));
+    assert.ok(html.includes(">42<"), "non-string ids still render");
+    assert.ok(html.includes('<script nonce="n0nce">'));
+    assert.doesNotMatch(html, /\son[a-z]+="/, "no inline handlers, which the CSP would block");
+  });
+});

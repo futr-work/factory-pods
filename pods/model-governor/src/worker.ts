@@ -7,6 +7,7 @@ import { renderPodUiHtml } from "./ui.js";
 import { TaskRecord } from "./types.js";
 import { getModelCatalog, resolveOptimalModel, recordUsage, getTelemetryStats, mapModel, getSubscriptionAdvisor } from "./governor.js";
 import { isPrivateLedgerRoute, authGate, modelApprovalRoute } from "./auth.js";
+import { cockpitSecurityHeaders, newCspNonce } from "@futr-work/pod-kernel/auth";
 import { EvidenceError, saveEvidence } from "./evidence.js";
 import { evidenceScorecard } from "./evidence-scorecard.js";
 import { runDiscovery, runScheduledDiscovery } from "./discovery.js";
@@ -138,12 +139,13 @@ export default {
       const hbRow = await db.prepare("SELECT value_json FROM pod_info WHERE key = 'heartbeat'").first<any>();
       const lastHb = hbRow?.value_json ? JSON.parse(hbRow.value_json) : null;
       const usageReport = await getUsageReport(db).catch(() => null);
-      const html = renderPodUiHtml(config, tasks, messages, stats, catalog, lastHb, usageReport);
+      const nonce = newCspNonce();
+      const html = renderPodUiHtml(config, tasks, messages, stats, catalog, lastHb, usageReport, nonce);
 
       if (method === "HEAD") {
         return new Response(null, { status: 200, headers: { ...corsHeaders, "Content-Type": "text/html; charset=utf-8" } });
       }
-      return new Response(html, { status: 200, headers: { ...corsHeaders, "Content-Type": "text/html; charset=utf-8" } });
+      return new Response(html, { status: 200, headers: { ...corsHeaders, ...cockpitSecurityHeaders(nonce), "Content-Type": "text/html; charset=utf-8" } });
     }
 
     // API: List Model Catalog with Pricing and Benchmarks (and OpenAI-compatible /v1/models)
