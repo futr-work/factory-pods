@@ -270,6 +270,7 @@ export async function ensureMeasurementSchemaUpgraded(
     )`),
     db.prepare("CREATE INDEX IF NOT EXISTS idx_ms_collector_due ON ms_collector_schedules(enabled, next_run_at ASC)"),
     db.prepare("CREATE INDEX IF NOT EXISTS idx_ms_collector_tenant_res ON ms_collector_schedules(tenant_id, resource_id, connector)"),
+    db.prepare("CREATE INDEX IF NOT EXISTS idx_ms_obs_rev_lookup ON ms_observations(tenant_id, resource_id, source, window_start, window_end, source_revision DESC)"),
   ]);
 
   let migratedObservations = false;
@@ -343,6 +344,9 @@ export async function ensureMeasurementSchemaUpgraded(
         ),
         db.prepare(
           "CREATE INDEX IF NOT EXISTS idx_ms_obs_compat ON ms_observations(tenant_id, resource_id, metric_id, comparability_key, dimensions_hash, source_revision DESC)"
+        ),
+        db.prepare(
+          "CREATE INDEX IF NOT EXISTS idx_ms_obs_rev_lookup ON ms_observations(tenant_id, resource_id, source, window_start, window_end, source_revision DESC)"
         ),
       ]);
       migratedObservations = true;

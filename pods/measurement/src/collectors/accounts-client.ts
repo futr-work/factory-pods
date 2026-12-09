@@ -106,7 +106,7 @@ export function resolveCredentialRefForBinding(
       (binding.connector === "bing_webmaster" && entry.kind === "bing_api_key");
     if (!connectorOk) continue;
     if (entry.tenantId !== binding.tenantId) continue;
-    const allowed = entry.allowedProperties[binding.resourceId];
+    const allowed = entry.allowedProperties?.[binding.resourceId];
     if (Array.isArray(allowed) && allowed.includes(binding.sourceResourceId)) {
       return ref;
     }

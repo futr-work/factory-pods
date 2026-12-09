@@ -365,6 +365,7 @@ CREATE INDEX IF NOT EXISTS idx_ms_attempts_run ON ms_attempts(run_id, attempt_nu
 CREATE INDEX IF NOT EXISTS idx_ms_evidence_tenant_res ON ms_evidence(tenant_id, resource_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_ms_obs_query ON ms_observations(tenant_id, resource_id, metric_id, window_start, window_end, source_revision DESC);
 CREATE INDEX IF NOT EXISTS idx_ms_obs_compat ON ms_observations(tenant_id, resource_id, metric_id, comparability_key, dimensions_hash, source_revision DESC);
+CREATE INDEX IF NOT EXISTS idx_ms_obs_rev_lookup ON ms_observations(tenant_id, resource_id, source, window_start, window_end, source_revision DESC);
 CREATE INDEX IF NOT EXISTS idx_ms_coverage_query ON ms_coverage(tenant_id, resource_id, source, window_start DESC);
 CREATE INDEX IF NOT EXISTS idx_ms_annotations_query ON ms_annotations(tenant_id, resource_id, occurred_at DESC);
 CREATE INDEX IF NOT EXISTS idx_ms_events_cursor ON ms_events(tenant_id, cursor_id ASC);

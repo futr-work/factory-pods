@@ -4,7 +4,8 @@ export type CollectorCredentialEntry =
   | {
       kind: "gsc_service_account";
       tenantId: string;
-      allowedProperties: Record<string, string[]>;
+      allowedProperties?: Record<string, string[]>;
+      scopeSource?: "accounts_pod";
       clientEmail: string;
       privateKeyPem: string;
       tokenUri?: string;
@@ -12,7 +13,8 @@ export type CollectorCredentialEntry =
   | {
       kind: "gsc_oauth_refresh";
       tenantId: string;
-      allowedProperties: Record<string, string[]>;
+      allowedProperties?: Record<string, string[]>;
+      scopeSource?: "accounts_pod";
       clientId: string;
       clientSecret: string;
       refreshToken: string;
@@ -21,7 +23,8 @@ export type CollectorCredentialEntry =
   | {
       kind: "bing_api_key";
       tenantId: string;
-      allowedProperties: Record<string, string[]>;
+      allowedProperties?: Record<string, string[]>;
+      scopeSource?: "accounts_pod";
       apiKey: string;
       apiBaseUrl?: string;
     };
@@ -83,8 +86,10 @@ export function parseCollectorCredentials(raw: string | undefined): Record<strin
   for (const [ref, entry] of Object.entries(parsed as Record<string, any>)) {
     if (!ref.trim() || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
     if (!isNonEmptyString(entry.tenantId)) continue;
+    const scopeSource = entry.scopeSource === "accounts_pod" ? "accounts_pod" : undefined;
     const allowedProperties = parseAllowedProperties(entry.allowedProperties);
-    if (!allowedProperties) continue;
+    if (entry.allowedProperties !== undefined && !allowedProperties) continue;
+    if (!allowedProperties && scopeSource !== "accounts_pod") continue;
 
     const tenantId = entry.tenantId.trim();
 
@@ -93,7 +98,8 @@ export function parseCollectorCredentials(raw: string | undefined): Record<strin
       out[ref.trim()] = {
         kind: "gsc_service_account",
         tenantId,
-        allowedProperties,
+        ...(allowedProperties ? { allowedProperties } : {}),
+        ...(scopeSource ? { scopeSource } : {}),
         clientEmail: entry.clientEmail.trim(),
         privateKeyPem: entry.privateKeyPem.trim(),
         tokenUri: isNonEmptyString(entry.tokenUri) ? entry.tokenUri.trim() : undefined,
@@ -109,7 +115,8 @@ export function parseCollectorCredentials(raw: string | undefined): Record<strin
       out[ref.trim()] = {
         kind: "gsc_oauth_refresh",
         tenantId,
-        allowedProperties,
+        ...(allowedProperties ? { allowedProperties } : {}),
+        ...(scopeSource ? { scopeSource } : {}),
         clientId: entry.clientId.trim(),
         clientSecret: entry.clientSecret.trim(),
         refreshToken: entry.refreshToken.trim(),
@@ -120,7 +127,8 @@ export function parseCollectorCredentials(raw: string | undefined): Record<strin
       out[ref.trim()] = {
         kind: "bing_api_key",
         tenantId,
-        allowedProperties,
+        ...(allowedProperties ? { allowedProperties } : {}),
+        ...(scopeSource ? { scopeSource } : {}),
         apiKey: entry.apiKey.trim(),
         apiBaseUrl: isNonEmptyString(entry.apiBaseUrl) ? entry.apiBaseUrl.trim() : undefined,
       };
@@ -169,9 +177,9 @@ export function resolveCollectorCredential(
     };
   }
 
-  const resourceAllowed =
-    entry.tenantId === params.tenantId &&
-    Object.prototype.hasOwnProperty.call(entry.allowedProperties, params.resourceId);
+  const resourceAllowed = entry.tenantId === params.tenantId &&
+    (entry.scopeSource === "accounts_pod" ||
+      (!!entry.allowedProperties && Object.prototype.hasOwnProperty.call(entry.allowedProperties, params.resourceId)));
   if (!resourceAllowed) {
     return {
       ok: false,
@@ -180,7 +188,13 @@ export function resolveCollectorCredential(
     };
   }
 
-  const allowedSourceProps = entry.allowedProperties[params.resourceId];
+  if (entry.scopeSource === "accounts_pod") {
+    return { ok: true, credential: entry, secretsToRedact: extractCredentialSecrets(entry) };
+  }
+  const allowedSourceProps = entry.allowedProperties?.[params.resourceId];
+  if (!allowedSourceProps) {
+    return { ok: false, errorClass: "credential_scope_denied", reason: "Credential is not authorized for this resource" };
+  }
   if (!allowedSourceProps.includes(params.sourceResourceId)) {
     return {
       ok: false,

@@ -107,6 +107,17 @@ function errorResponse(err: unknown): Response {
   return jsonResponse({ error: message }, 500);
 }
 
+function accountsClientFor(env: Env): AccountsPodClient | undefined {
+  if ((!env.ACCOUNTS_POD && !env.ACCOUNTS_POD_URL) || !env.ACCOUNTS_POD_TOKEN) return undefined;
+  return new AccountsPodClient({
+    serviceBinding: env.ACCOUNTS_POD,
+    baseUrl: env.ACCOUNTS_POD_URL,
+    token: env.ACCOUNTS_POD_TOKEN,
+    fetchImpl: env.COLLECTOR_FETCH,
+    allowLoopbackHttp: env.ACCOUNTS_ALLOW_LOOPBACK_HTTP === "1",
+  });
+}
+
 async function parseJsonBody(request: Request): Promise<Record<string, any>> {
   let parsed: unknown;
   try {
@@ -522,6 +533,7 @@ export default {
           const scheduler = new MeasurementCollectorScheduler(db, service, {
             collectorCredentialsRaw: env.COLLECTOR_CREDENTIALS,
             fetchImpl: env.COLLECTOR_FETCH,
+            accountsClient: accountsClientFor(env),
           });
           const result = await scheduler.upsertSchedule(body as any);
           return jsonResponse(result, 201);
@@ -550,6 +562,7 @@ export default {
           const scheduler = new MeasurementCollectorScheduler(db, service, {
             collectorCredentialsRaw: env.COLLECTOR_CREDENTIALS,
             fetchImpl: env.COLLECTOR_FETCH,
+            accountsClient: accountsClientFor(env),
           });
           const items = await scheduler.getCollectorStatus({
             tenantId,
@@ -639,6 +652,7 @@ export default {
           const scheduler = new MeasurementCollectorScheduler(db, service, {
             collectorCredentialsRaw: env.COLLECTOR_CREDENTIALS,
             fetchImpl: env.COLLECTOR_FETCH,
+            accountsClient,
           });
 
           const synced: Array<{
@@ -764,6 +778,7 @@ export default {
           const scheduler = new MeasurementCollectorScheduler(db, service, {
             collectorCredentialsRaw: env.COLLECTOR_CREDENTIALS,
             fetchImpl: env.COLLECTOR_FETCH,
+            accountsClient: accountsClientFor(env),
           });
           if (scheduleId) {
             const sched = await scheduler.getScheduleById(tenantId, scheduleId);
@@ -1139,8 +1154,9 @@ export default {
       const scheduler = new MeasurementCollectorScheduler(db, collectorService, {
         collectorCredentialsRaw: env.COLLECTOR_CREDENTIALS,
         fetchImpl: env.COLLECTOR_FETCH,
+        accountsClient: accountsClientFor(env),
       });
-      await scheduler.runDueSchedules({ maxSchedules: 5 });
+      await scheduler.runDueSchedules({ maxSchedules: 5, maxWindows: 1 });
     } catch {
       // Errors are durably recorded per-schedule in ms_collector_schedules & ms_coverage
     }
