@@ -39,6 +39,31 @@ echo "== type check"
 npx tsc --noEmit
 echo "== tests"
 npm test
+echo "== Cloudflare-off SQLite boot (src/main.ts without Workers)"
+QS_PORT="$(node -e 'const net=require("net");const s=net.createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close();});')"
+QS_TMP="$(mktemp -d)"
+env -u CLOUDFLARE_API_TOKEN -u CLOUDFLARE_ACCOUNT_ID PORT="$QS_PORT" TMPDIR="$QS_TMP" MEASUREMENT_DB_PATH="$QS_TMP/pod.sqlite" ACCOUNTS_DB_PATH="$QS_TMP/pod.sqlite" FACTORY_HUB_TOKEN="qs-test-token" npx --no-install tsx src/main.ts serve >"$QS_TMP/server.log" 2>&1 &
+QS_PID=$!
+QS_OK=0
+for _ in $(seq 1 60); do
+  if curl -fsS "http://127.0.0.1:${QS_PORT}/health" 2>/dev/null | grep -q '"healthy"'; then
+    QS_OK=1
+    break
+  fi
+  if ! kill -0 "$QS_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.25
+done
+kill "$QS_PID" 2>/dev/null || true
+wait "$QS_PID" 2>/dev/null || true
+if [[ "$QS_OK" != "1" ]]; then
+  echo "Cloudflare-off boot failed for $TEMPLATE:"
+  cat "$QS_TMP/server.log" || true
+  rm -rf -- "$QS_TMP"
+  exit 1
+fi
+rm -rf -- "$QS_TMP"
 echo "== deploy dry run (bundles the worker; needs no Cloudflare account)"
 npx wrangler deploy --dry-run --outdir "$WORK/dist" >/dev/null
 echo "quickstart-e2e: OK ($TEMPLATE)"

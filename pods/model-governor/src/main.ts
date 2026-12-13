@@ -83,6 +83,7 @@ async function main() {
         const result = await activeHandler.handle(taskRecord, {
           podConfig: config,
           now,
+          db,
           publishEvent: async (evTopic, toPod, pl) => {
             await tincan.publish(evTopic, toPod, pl);
             await db.prepare(`
