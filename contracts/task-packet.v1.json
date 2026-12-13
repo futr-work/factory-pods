@@ -1,0 +1,232 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://futr.work/contracts/task-packet.v1.json",
+  "title": "TaskPacketV1",
+  "description": "Canonical cross-surface task identity and provenance packet for Factory Pods.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "taskId",
+    "scope",
+    "repo",
+    "host",
+    "originSurface",
+    "status",
+    "sourceCaptureId",
+    "evidence",
+    "createdAt",
+    "updatedAt"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "task-packet.v1"
+    },
+    "taskId": {
+      "type": "string",
+      "description": "Deterministic owned task identity (tsk_<hex> or Zettelkasten zid YYYYMMDDHHmm-<source>-<short8>[-N]); never a storage row counter.",
+      "pattern": "^(?:tsk_[a-f0-9]{16,32}|[0-9]{12}-[a-z0-9][a-z0-9_-]{0,31}-[a-f0-9]{8}(?:-[2-9]|-[1-9][0-9]+)?)$"
+    },
+    "zid": {
+      "type": "string",
+      "description": "Optional canonical Zettelkasten ID (YYYYMMDDHHmm-<source>-<short8>[-N]) for cross-surface linking.",
+      "pattern": "^[0-9]{12}-[a-z0-9][a-z0-9_-]{0,31}-[a-f0-9]{8}(?:-[2-9]|-[1-9][0-9]+)?$"
+    },
+    "scope": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+      "maxLength": 200
+    },
+    "host": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "originSurface": {
+      "type": "string",
+      "enum": [
+        "inbox",
+        "voice",
+        "chat",
+        "cli",
+        "github",
+        "api",
+        "webhook",
+        "scheduler",
+        "other"
+      ]
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "captured",
+        "classified",
+        "queued",
+        "running",
+        "awaiting_approval",
+        "completed",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "sourceCaptureId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "classificationReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "receiptId",
+        "decision",
+        "digest",
+        "classifiedAt"
+      ],
+      "properties": {
+        "receiptId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "work",
+            "note",
+            "escalate",
+            "reject"
+          ]
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "classifiedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "issueLink": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "ref"
+      ],
+      "properties": {
+        "provider": {
+          "type": "string",
+          "enum": [
+            "github",
+            "gitlab",
+            "linear",
+            "jira",
+            "other"
+          ]
+        },
+        "ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 512
+        }
+      }
+    },
+    "hubNote": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "zid"
+      ],
+      "properties": {
+        "zid": {
+          "type": "string",
+          "pattern": "^[0-9]{12}-[a-z0-9][a-z0-9_-]{0,31}-[a-f0-9]{8}(?:-[2-9]|-[1-9][0-9]+)?$"
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "contributors": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "uri": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      }
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "ref",
+          "recordedAt"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "receipt",
+              "commit",
+              "pr",
+              "test",
+              "artifact",
+              "transcript",
+              "handoff",
+              "other"
+            ]
+          },
+          "ref": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "recordedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      }
+    },
+    "createdAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "updatedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "metadata": {
+      "type": "object",
+      "description": "Optional private overlay or caller-scoped extension attributes.",
+      "additionalProperties": true
+    }
+  }
+}
