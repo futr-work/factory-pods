@@ -41,8 +41,16 @@ echo "== tests"
 npm test
 echo "== Cloudflare-off SQLite boot (src/main.ts without Workers)"
 QS_PORT="$(node -e 'const net=require("net");const s=net.createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close();});')"
-QS_TMP="$(mktemp -d)"
-env -u CLOUDFLARE_API_TOKEN -u CLOUDFLARE_ACCOUNT_ID PORT="$QS_PORT" TMPDIR="$QS_TMP" MEASUREMENT_DB_PATH="$QS_TMP/pod.sqlite" ACCOUNTS_DB_PATH="$QS_TMP/pod.sqlite" FACTORY_HUB_TOKEN="qs-test-token" npx --no-install tsx src/main.ts serve >"$QS_TMP/server.log" 2>&1 &
+QS_TMP="$WORK/qs-sqlite"
+mkdir -p "$QS_TMP"
+QS_UNSET=()
+while IFS='=' read -r k _; do
+  case "$k" in
+    CLOUDFLARE_*|WRANGLER_*|CF_*|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy)
+      QS_UNSET+=(-u "$k") ;;
+  esac
+done < <(env)
+env "${QS_UNSET[@]}" PORT="$QS_PORT" TMPDIR="$QS_TMP" MEASUREMENT_DB_PATH="$QS_TMP/pod.sqlite" ACCOUNTS_DB_PATH="$QS_TMP/pod.sqlite" FACTORY_HUB_TOKEN="qs-test-token" npx --no-install tsx src/main.ts serve >"$QS_TMP/server.log" 2>&1 &
 QS_PID=$!
 QS_OK=0
 for _ in $(seq 1 60); do
@@ -60,10 +68,13 @@ wait "$QS_PID" 2>/dev/null || true
 if [[ "$QS_OK" != "1" ]]; then
   echo "Cloudflare-off boot failed for $TEMPLATE:"
   cat "$QS_TMP/server.log" || true
-  rm -rf -- "$QS_TMP"
   exit 1
 fi
-rm -rf -- "$QS_TMP"
+if ! find "$QS_TMP" -name '*.sqlite' -size +0c | grep -q .; then
+  echo "Cloudflare-off boot did not initialize a local SQLite database for $TEMPLATE:"
+  cat "$QS_TMP/server.log" || true
+  exit 1
+fi
 echo "== deploy dry run (bundles the worker; needs no Cloudflare account)"
 npx wrangler deploy --dry-run --outdir "$WORK/dist" >/dev/null
 echo "quickstart-e2e: OK ($TEMPLATE)"

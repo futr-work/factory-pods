@@ -1,10 +1,12 @@
 // Cloudflare-off CI gate: every pod must boot through src/main.ts on SQLite
 // using plain Node (no Cloudflare Workers / wrangler / miniflare runtime).
+// Executed automatically in CI by `npm run test:root` (`node --test tests/*.test.mjs`)
+// and runnable standalone via `npm run test:cloudflare-off`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -15,8 +17,14 @@ const rootDir = join(dirname(fileURLToPath(import.meta.url)), "..");
 const podsDir = join(rootDir, "pods");
 const tsxCli = join(rootDir, "node_modules", "tsx", "dist", "cli.mjs");
 
-const CLOUDFLARE_ONLY_IMPORT_RE = /\bfrom\s+["']cloudflare:[^"']+["']|\bimport\s*\(\s*["']cloudflare:[^"']+["']\s*\)|\brequire\s*\(\s*["']cloudflare:[^"']+["']\s*\)/;
-const SQLITE_STORAGE_IMPORT_RE = /@futr-work\/pod-kernel\/storage\/sqlite/;
+const CLOUDFLARE_ONLY_IMPORT_RE =
+  /(?:^|\n)\s*import\s+["']cloudflare:[^"']+["']|\bfrom\s+["']cloudflare:[^"']+["']|\bimport\s*\(\s*["']cloudflare:[^"']+["']\s*\)|\brequire\s*\(\s*["']cloudflare:[^"']+["']\s*\)/;
+const SQLITE_STORAGE_IMPORT_RE =
+  /(?:^|\n)\s*import\b[^;\n]*["']@futr-work\/pod-kernel\/storage\/sqlite["']/;
+
+function stripComments(src) {
+  return src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+}
 
 function listPodDirs() {
   return readdirSync(podsDir, { withFileTypes: true })
@@ -36,7 +44,7 @@ function collectSourceFiles(dir) {
       out.push(full);
     }
   }
-  return out;
+  return out.sort();
 }
 
 export function auditPodCloudflareOffPortability(podDir) {
@@ -45,9 +53,9 @@ export function auditPodCloudflareOffPortability(podDir) {
   if (!existsSync(mainTs)) {
     errors.push("missing src/main.ts local Node entrypoint");
   } else {
-    const mainSrc = readFileSync(mainTs, "utf8");
+    const mainSrc = stripComments(readFileSync(mainTs, "utf8"));
     if (!SQLITE_STORAGE_IMPORT_RE.test(mainSrc)) {
-      errors.push("src/main.ts must use @futr-work/pod-kernel/storage/sqlite (SqliteFileStorage)");
+      errors.push("src/main.ts must import @futr-work/pod-kernel/storage/sqlite (SqliteFileStorage)");
     }
     if (CLOUDFLARE_ONLY_IMPORT_RE.test(mainSrc)) {
       errors.push("src/main.ts imports Cloudflare-only runtime module");
@@ -64,7 +72,7 @@ export function auditPodCloudflareOffPortability(podDir) {
     }
   }
   for (const file of collectSourceFiles(join(podDir, "src"))) {
-    const src = readFileSync(file, "utf8");
+    const src = stripComments(readFileSync(file, "utf8"));
     if (CLOUDFLARE_ONLY_IMPORT_RE.test(src)) {
       errors.push(`${file} imports a Cloudflare-only runtime module`);
     }
@@ -96,15 +104,19 @@ function findSqliteFiles(dir) {
       found.push(full);
     }
   }
-  return found;
+  return found.sort();
+}
+
+function childHasExited(child) {
+  return child.exitCode !== null || child.signalCode !== null;
 }
 
 async function waitForHealth(baseUrl, child, getLogs, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   let lastErr = "no response";
   while (Date.now() < deadline) {
-    if (child.exitCode !== null) {
-      throw new Error(`pod exited early with code ${child.exitCode}:\n${getLogs()}`);
+    if (childHasExited(child)) {
+      throw new Error(`pod exited early (code=${child.exitCode}, signal=${child.signalCode}):\n${getLogs()}`);
     }
     try {
       const res = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(1000) });
@@ -121,29 +133,52 @@ async function waitForHealth(baseUrl, child, getLogs, timeoutMs = 15000) {
 }
 
 async function stopChild(child) {
-  if (child.exitCode !== null) return;
+  if (childHasExited(child)) return;
   const exited = new Promise((resolve) => child.once("exit", resolve));
   child.kill("SIGTERM");
   const winner = await Promise.race([
     exited.then(() => "exited"),
     new Promise((resolve) => setTimeout(() => resolve("timeout"), 3000)),
   ]);
-  if (winner === "timeout" && child.exitCode === null) {
+  if (winner === "timeout" && !childHasExited(child)) {
     child.kill("SIGKILL");
-    await exited;
+    await Promise.race([
+      exited,
+      new Promise((resolve) => setTimeout(resolve, 2000)),
+    ]);
   }
 }
 
 const pods = listPodDirs();
 
-test("cloudflare-off gate rejects a Workers-only pod without src/main.ts or SQLite", () => {
-  const fakeDir = mkdtempSync(join(tmpdir(), "workers-only-pod-"));
+test("cloudflare-off gate rejects Workers-only pods, cloudflare:* imports, and comment-only SQLite refs", () => {
+  // 1. Workers-only pod with worker.ts and no src/main.ts
+  const workersOnlyDir = mkdtempSync(join(tmpdir(), "workers-only-pod-"));
   try {
-    const errs = auditPodCloudflareOffPortability(fakeDir);
-    assert.ok(errs.length >= 2, `expected portability errors, got: ${JSON.stringify(errs)}`);
-    assert.ok(errs.some((e) => e.includes("src/main.ts")), "must fail when src/main.ts is missing");
+    mkdirSync(join(workersOnlyDir, "src"), { recursive: true });
+    writeFileSync(join(workersOnlyDir, "package.json"), JSON.stringify({ name: "workers-only", scripts: { dev: "wrangler dev" } }));
+    writeFileSync(join(workersOnlyDir, "src", "worker.ts"), 'export default { fetch() { return new Response("ok"); } };\n');
+    const errs = auditPodCloudflareOffPortability(workersOnlyDir);
+    assert.ok(errs.some((e) => e.includes("src/main.ts")), `expected missing main.ts error, got: ${JSON.stringify(errs)}`);
+    assert.ok(errs.some((e) => e.includes("scripts.serve")), `expected missing serve script error, got: ${JSON.stringify(errs)}`);
   } finally {
-    rmSync(fakeDir, { recursive: true, force: true });
+    rmSync(workersOnlyDir, { recursive: true, force: true });
+  }
+
+  // 2. Pod importing bare `cloudflare:workers` and mentioning sqlite only in a comment
+  const cfImportDir = mkdtempSync(join(tmpdir(), "cf-import-pod-"));
+  try {
+    mkdirSync(join(cfImportDir, "src"), { recursive: true });
+    writeFileSync(join(cfImportDir, "package.json"), JSON.stringify({ name: "cf-import", scripts: { serve: "tsx src/main.ts serve" } }));
+    writeFileSync(
+      join(cfImportDir, "src", "main.ts"),
+      '// @futr-work/pod-kernel/storage/sqlite\nimport "cloudflare:workers";\nexport const x = 1;\n',
+    );
+    const errs = auditPodCloudflareOffPortability(cfImportDir);
+    assert.ok(errs.some((e) => e.includes("storage/sqlite")), `comment-only sqlite must fail: ${JSON.stringify(errs)}`);
+    assert.ok(errs.some((e) => e.includes("Cloudflare-only")), `bare cloudflare:* import must fail: ${JSON.stringify(errs)}`);
+  } finally {
+    rmSync(cfImportDir, { recursive: true, force: true });
   }
 });
 
@@ -163,7 +198,15 @@ for (const pod of pods) {
     const dbFile = join(isolatedTmp, `${pod}.sqlite`);
     const cleanEnv = { ...process.env };
     for (const key of Object.keys(cleanEnv)) {
-      if (key.startsWith("CLOUDFLARE_") || key.startsWith("WRANGLER_") || key.startsWith("CF_")) {
+      const upper = key.toUpperCase();
+      if (
+        upper.startsWith("CLOUDFLARE_") ||
+        upper.startsWith("WRANGLER_") ||
+        upper.startsWith("CF_") ||
+        upper === "HTTP_PROXY" ||
+        upper === "HTTPS_PROXY" ||
+        upper === "ALL_PROXY"
+      ) {
         delete cleanEnv[key];
       }
     }
@@ -199,18 +242,6 @@ for (const pod of pods) {
       const health = await waitForHealth(baseUrl, child, getLogs);
       assert.equal(health.status, "healthy", `${pod} /health must report healthy: ${JSON.stringify(health)}`);
 
-      const sqliteFiles = findSqliteFiles(isolatedTmp);
-      assert.ok(sqliteFiles.length >= 1, `${pod} must initialize a local SQLite database file under ${isolatedTmp}`);
-      const activeDb = sqliteFiles[0];
-      assert.ok(statSync(activeDb).size > 0, `${pod} SQLite file ${activeDb} is empty`);
-      const ro = new DatabaseSync(activeDb, { readOnly: true });
-      try {
-        const tables = ro.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all();
-        assert.ok(tables.length > 0, `${pod} SQLite schema must contain at least one table`);
-      } finally {
-        ro.close();
-      }
-
       if (pod === "accounts" || pod === "measurement") {
         const apiPath = pod === "accounts"
           ? "/api/accounts/principals?tenantId=cf-off-tenant"
@@ -240,11 +271,29 @@ for (const pod of pods) {
             };
         const taskRes = await fetch(`${baseUrl}/api/task`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer cf-off-synthetic-test-token",
+          },
           body: JSON.stringify(taskBody),
           signal: AbortSignal.timeout(5000),
         });
         assert.equal(taskRes.status, 200, `${pod} POST /api/task must persist & execute on SQLite (got ${taskRes.status}: ${await taskRes.text()})`);
+      }
+
+      // Stop cleanly before inspecting SQLite on disk so WAL/journal state is flushed.
+      await stopChild(child);
+
+      const sqliteFiles = findSqliteFiles(isolatedTmp);
+      assert.ok(sqliteFiles.length >= 1, `${pod} must initialize a local SQLite database file under ${isolatedTmp}`);
+      const activeDb = existsSync(dbFile) ? dbFile : sqliteFiles[0];
+      assert.ok(statSync(activeDb).size > 0, `${pod} SQLite file ${activeDb} is empty`);
+      const ro = new DatabaseSync(activeDb, { readOnly: true });
+      try {
+        const tables = ro.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all();
+        assert.ok(tables.length > 0, `${pod} SQLite schema must contain at least one table`);
+      } finally {
+        ro.close();
       }
     } finally {
       await stopChild(child);
