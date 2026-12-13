@@ -90,6 +90,10 @@ export const TaskPacketV1Schema = z
   .refine(
     (packet) => Date.parse(packet.updatedAt) >= Date.parse(packet.createdAt),
     { message: "updatedAt must be greater than or equal to createdAt", path: ["updatedAt"] },
+  )
+  .refine(
+    (packet) => packet.zid === undefined || !ZID_RE.test(packet.taskId) || packet.taskId === packet.zid,
+    { message: "zid must match taskId when taskId is a zid", path: ["zid"] },
   );
 
 export type OriginSurface = (typeof ORIGIN_SURFACES)[number];
@@ -100,12 +104,24 @@ export type HubNoteRef = z.infer<typeof HubNoteSchema>;
 export type EvidencePointer = z.infer<typeof EvidencePointerSchema>;
 export type TaskPacketV1 = z.infer<typeof TaskPacketV1Schema>;
 
+const ISO_TZ_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[zZ]|[+-]\d{2}:\d{2})$/;
+
 function normalizeUtcIso(raw: string | Date): string {
-  const date = raw instanceof Date ? raw : new Date(raw);
-  if (Number.isNaN(date.getTime())) {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!ISO_TZ_RE.test(trimmed)) {
+      throw new Error(`Timestamp must be ISO-8601 with explicit timezone offset: ${raw}`);
+    }
+    const date = new Date(trimmed);
+    if (Number.isNaN(date.getTime())) {
+      throw new Error(`Invalid UTC timestamp: ${raw}`);
+    }
+    return date.toISOString();
+  }
+  if (!(raw instanceof Date) || Number.isNaN(raw.getTime())) {
     throw new Error(`Invalid UTC timestamp: ${String(raw)}`);
   }
-  return date.toISOString();
+  return raw.toISOString();
 }
 
 function formatZidMinute(raw: string | Date): string {
@@ -235,9 +251,13 @@ export function createTaskPacket(input: CreateTaskPacketInput): TaskPacketV1 {
           collisionIndex: input.collisionIndex,
         })
       : undefined);
+  const scheme = input.idScheme ?? "tsk";
+  if (scheme !== "tsk" && scheme !== "zid") {
+    throw new Error(`Unsupported idScheme: ${String(scheme)}`);
+  }
   const taskId =
     input.taskId ??
-    (input.idScheme === "zid"
+    (scheme === "zid"
       ? (() => {
           if (!computedZid) {
             throw new Error("idScheme 'zid' requires contentHash or explicit zid");
