@@ -143,6 +143,56 @@ describe("task-packet.v1 deterministic identity & validation", () => {
     assert.equal(validateTaskPacket({ ...valid, unexpectedField: true }).valid, false);
     assert.equal(validateTaskPacket({ ...valid, updatedAt: "2026-11-28T23:53:00Z" }).valid, false);
     assert.equal(validateTaskPacket({ ...valid, repo: "not-a-repo" }).valid, false);
+    assert.equal(
+      validateTaskPacket({
+        ...valid,
+        taskId: "202611282354-inbox-19b025c8",
+        zid: "202611282354-voice-aaaaaaaa",
+      }).valid,
+      false,
+    );
+    assert.equal(
+      validateTaskPacket({
+        ...valid,
+        hubNote: { zid: "202611282354-inbox-19b025c8", contributors: ["a", "a"] },
+      }).valid,
+      false,
+    );
+  });
+
+  it("rejects timezone-less timestamps and unsupported idScheme values", () => {
+    assert.throws(
+      () =>
+        mintTaskId({
+          originSurface: "inbox",
+          sourceCaptureId: "cap-1",
+          repo: "futr-work/factory-pods",
+          createdAt: "2026-11-28T23:54:00",
+        }),
+      /explicit timezone offset/,
+    );
+    assert.throws(
+      () =>
+        mintZid({
+          createdAt: "2026-11-28T23:54:00",
+          source: "inbox",
+          contentHash: "a".repeat(64),
+        }),
+      /explicit timezone offset/,
+    );
+    assert.throws(
+      () =>
+        createTaskPacket({
+          scope: "Bad scheme",
+          repo: "futr-work/factory-pods",
+          host: "worker-01",
+          originSurface: "cli",
+          sourceCaptureId: "cap-1",
+          createdAt: "2026-11-28T23:54:00Z",
+          idScheme: "bogus" as "tsk",
+        }),
+      /Unsupported idScheme/,
+    );
   });
 
   it("stays aligned with contracts/task-packet.v1.json", () => {
