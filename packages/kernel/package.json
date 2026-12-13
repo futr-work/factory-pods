@@ -23,7 +23,8 @@
     "./storage": "./src/storage/index.ts",
     "./storage/types": "./src/storage/types.ts",
     "./storage/d1": "./src/storage/d1.ts",
-    "./storage/sqlite": "./src/storage/sqlite.ts"
+    "./storage/sqlite": "./src/storage/sqlite.ts",
+    "./task-packet": "./src/task-packet.ts"
   },
   "scripts": {
     "build": "tsc",
