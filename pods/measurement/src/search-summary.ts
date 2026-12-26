@@ -44,7 +44,6 @@ export interface SearchSummaryInput {
 
 export interface SearchBreakdownInput extends SearchSummaryInput {
   resourceId: string;
-  by: string;
   limit?: number;
 }
 
@@ -236,66 +235,28 @@ export async function searchSummary(db: PodStorage, input: SearchSummaryInput) {
   };
 }
 
-export async function searchBreakdown(db: PodStorage, input: SearchBreakdownInput) {
-  const tenantId = requireId(input.tenantId, "tenantId");
-  const resourceId = requireId(input.resourceId, "resourceId");
-  if (input.by !== "page" && input.by !== "query") throw new ValidationError("'by' must be 'page' or 'query'");
-  const by = input.by;
-  const other = by === "page" ? "query" : "page";
-  const limit = requireInt(input.limit, "limit", 100, 1, 500);
-  const property = await readProperty(db, tenantId, resourceId, input);
-  const period = property.period;
-  const { collectedDays, truncatedDays, previous } = comparePeriods(period, property.sites.get(resourceId) ?? []);
-  const base = {
-    tenantId, resourceId, source: SOURCE, searchType: SEARCH_TYPE, by, period, basis: "identified_searches" as const, collectedDays, truncatedDays,
-  };
-  if (!period) return { ...base, withheldRows: 0, rows: [] };
-  // A row missing from a capped day is unknown, so capped periods cannot be compared row by row.
-  const comparable = previous !== null && truncatedDays.current === 0 && truncatedDays.previous === 0;
-  // One pass over the narrowest index, returning page and query pairs that are folded into labels below. Unary plus
-  // keeps the planner off the source index, which would also read the metrics not needed here. `by` and `other` are
-  // the two literals checked above, never caller text.
-  const res = await db
-    .prepare(
-      `WITH ranked AS (
-         SELECT metric_id, window_start AS day, dimensions_hash, numerator, denominator,
-                json_extract(dimensions_json, '$.${by}') AS label, json_extract(dimensions_json, '$.${other}') AS related,
-                ROW_NUMBER() OVER (PARTITION BY metric_id, window_start, dimensions_hash ORDER BY ${LATEST_FIRST}) AS place
-         FROM ms_observations
-         WHERE tenant_id = ? AND resource_id = ? AND metric_id IN ('gsc_clicks', 'gsc_position') AND +source = ?
-           AND comparability_key IN ('${CLICKS_KEY}', '${POSITION_KEY}')
-           AND window_start = window_end AND window_start >= ? AND window_end <= ?
-           AND json_extract(dimensions_json, '$.scope') = 'Breakdown' AND json_extract(dimensions_json, '$.search_type') = ?
-           AND json_extract(dimensions_json, '$.value_status') = 'measured'
-       ), paired AS (
-         SELECT label, related, day >= ? AS is_current,
-           MAX(CASE WHEN metric_id = 'gsc_clicks' THEN numerator END) AS clicks,
-           MAX(CASE WHEN metric_id = 'gsc_position' THEN denominator END) AS impressions,
-           MAX(CASE WHEN metric_id = 'gsc_position' THEN numerator END) AS weighted
-         FROM ranked WHERE place = 1 AND label IS NOT NULL GROUP BY day, dimensions_hash
-       )
-       SELECT label, related, is_current, SUM(clicks) AS clicks, SUM(impressions) AS impressions, SUM(weighted) AS weighted,
-         MAX(clicks IS NULL OR impressions IS NULL OR weighted IS NULL) AS incomplete
-       FROM paired GROUP BY label, related, is_current`
-    )
-    .bind(
-      tenantId, resourceId, SOURCE,
-      comparable ? period.previousStart : period.windowStart, // Rows that cannot be compared are not read.
-      period.windowEnd, SEARCH_TYPE, period.windowStart
-    )
-    .all<any>();
+interface Label {
+  current: number[];
+  previous: number[];
+  incomplete: boolean;
+  related: string | null;
+  relatedShown: number;
+}
 
-  interface Label { current: number[]; previous: number[]; incomplete: boolean; related: string | null; relatedShown: number }
+function foldPairs(pairs: any[], by: "page" | "query", other: "page" | "query", relatedKey: string, limit: number, comparable: boolean) {
   const labels = new Map<string, Label>();
-  for (const row of res.results || []) {
-    const label = labels.get(row.label) ?? { current: [0, 0, 0], previous: [0, 0, 0], incomplete: false, related: null, relatedShown: -1 };
-    labels.set(row.label, label);
+  for (const row of pairs) {
+    const name = row[by];
+    if (name === null) continue;
+    const related = row[other];
+    const label = labels.get(name) ?? { current: [0, 0, 0], previous: [0, 0, 0], incomplete: false, related: null, relatedShown: -1 };
+    labels.set(name, label);
     if (row.incomplete) label.incomplete = true;
     const side = row.is_current ? label.current : label.previous;
     [row.clicks, row.impressions, row.weighted].forEach((value, i) => (side[i] += Number(value ?? 0)));
     const shown = Number(row.impressions ?? 0);
-    if (row.is_current && row.related !== null && (shown > label.relatedShown || (shown === label.relatedShown && row.related < label.related!))) {
-      label.related = row.related;
+    if (row.is_current && related !== null && (shown > label.relatedShown || (shown === label.relatedShown && related < label.related!))) {
+      label.related = related;
       label.relatedShown = shown;
     }
   }
@@ -307,13 +268,66 @@ export async function searchBreakdown(db: PodStorage, input: SearchBreakdownInpu
     .slice(0, limit);
 
   return {
-    ...base,
     withheldRows,
     rows: rows.map(([name, label]) => ({
       [by]: name,
-      [by === "page" ? "topQuery" : "topPage"]: label.related,
+      [relatedKey]: label.related,
       current: totals(label.current[0], label.current[1], label.current[2]),
       previous: comparable ? totals(label.previous[0], label.previous[1], label.previous[2]) : null,
     })),
+  };
+}
+
+export async function searchBreakdown(db: PodStorage, input: SearchBreakdownInput) {
+  const tenantId = requireId(input.tenantId, "tenantId");
+  const resourceId = requireId(input.resourceId, "resourceId");
+  const limit = requireInt(input.limit, "limit", 100, 1, 500);
+  const property = await readProperty(db, tenantId, resourceId, input);
+  const period = property.period;
+  const { collectedDays, truncatedDays, previous } = comparePeriods(period, property.sites.get(resourceId) ?? []);
+  const base = {
+    tenantId, resourceId, source: SOURCE, searchType: SEARCH_TYPE, period, basis: "identified_searches" as const, collectedDays, truncatedDays,
+  };
+  if (!period) return { ...base, pages: { withheldRows: 0, rows: [] }, queries: { withheldRows: 0, rows: [] } };
+  // A row missing from a capped day is unknown, so capped periods cannot be compared row by row.
+  const comparable = previous !== null && truncatedDays.current === 0 && truncatedDays.previous === 0;
+  // This is the costly read: a large site has tens of thousands of rows, and D1 refuses work after a few such scans
+  // in ten seconds. One pass returns page and query pairs that serve both lists. Unary plus keeps the planner off the
+  // source index, which would also read the metrics not needed here.
+  const res = await db
+    .prepare(
+      `WITH ranked AS (
+         SELECT metric_id, window_start AS day, dimensions_hash, numerator, denominator,
+                json_extract(dimensions_json, '$.page') AS page, json_extract(dimensions_json, '$.query') AS query,
+                ROW_NUMBER() OVER (PARTITION BY metric_id, window_start, dimensions_hash ORDER BY ${LATEST_FIRST}) AS place
+         FROM ms_observations
+         WHERE tenant_id = ? AND resource_id = ? AND metric_id IN ('gsc_clicks', 'gsc_position') AND +source = ?
+           AND comparability_key IN ('${CLICKS_KEY}', '${POSITION_KEY}')
+           AND window_start = window_end AND window_start >= ? AND window_end <= ?
+           AND json_extract(dimensions_json, '$.scope') = 'Breakdown' AND json_extract(dimensions_json, '$.search_type') = ?
+           AND json_extract(dimensions_json, '$.value_status') = 'measured'
+       ), paired AS (
+         SELECT page, query, day >= ? AS is_current,
+           MAX(CASE WHEN metric_id = 'gsc_clicks' THEN numerator END) AS clicks,
+           MAX(CASE WHEN metric_id = 'gsc_position' THEN denominator END) AS impressions,
+           MAX(CASE WHEN metric_id = 'gsc_position' THEN numerator END) AS weighted
+         FROM ranked WHERE place = 1 GROUP BY day, dimensions_hash
+       )
+       SELECT page, query, is_current, SUM(clicks) AS clicks, SUM(impressions) AS impressions, SUM(weighted) AS weighted,
+         MAX(clicks IS NULL OR impressions IS NULL OR weighted IS NULL) AS incomplete
+       FROM paired GROUP BY page, query, is_current`
+    )
+    .bind(
+      tenantId, resourceId, SOURCE,
+      comparable ? period.previousStart : period.windowStart, // Rows that cannot be compared are not read.
+      period.windowEnd, SEARCH_TYPE, period.windowStart
+    )
+    .all<any>();
+
+  const pairs = res.results || [];
+  return {
+    ...base,
+    pages: foldPairs(pairs, "page", "query", "topQuery", limit, comparable),
+    queries: foldPairs(pairs, "query", "page", "topPage", limit, comparable),
   };
 }

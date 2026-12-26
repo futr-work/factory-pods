@@ -884,7 +884,7 @@ export default {
           return jsonResponse(
             url.pathname.endsWith("/summary")
               ? await searchSummary(db, input)
-              : await searchBreakdown(db, { ...input, resourceId: resourceId ?? "", by: param("by") ?? "page", limit: number("limit") }),
+              : await searchBreakdown(db, { ...input, resourceId: resourceId ?? "", limit: number("limit") }),
             200
           );
         }

@@ -32,7 +32,7 @@ npm run smoke:runtime
 | `GET /api/measurement/series` | Scoped `read` | Query compatible revisioned series + correction lineage |
 | `GET /api/measurement/coverage` | Scoped `read` | Coverage, lag, freshness & reconciliation matrix |
 | `GET /api/measurement/search/summary` | Scoped `read` | Search Console totals per site for a period and the one before it; `previous` is null unless every day was collected |
-| `GET /api/measurement/search/breakdown` | Scoped `read` | Same comparison for one site `by=page` or `by=query`, covering identified searches only; row comparisons are withheld when a day hit the row limit |
+| `GET /api/measurement/search/breakdown` | Scoped `read` | Same comparison for one site's pages and queries, covering identified searches only; row comparisons are withheld when a day hit the row limit |
 | `GET /api/measurement/evidence/:evidenceId` | Scoped `read` | Safe immutable evidence metadata (never raw bytes) |
 | `GET /api/measurement/events` | Scoped `read` | Worldview-ready monotonic cursor delta feed |
 | `GET/POST /mcp` | Hub or Scoped | Stateless MCP v2 (`2026-07-28`) + Code Mode (`search`/`execute`) |
