@@ -197,6 +197,10 @@ test("incomplete, incompatible, non-web and other-tenant rows never change the f
   const unpaired = (await call("admin", breakdown)).json;
   assert.deepEqual([unpaired.withheldRows, unpaired.rows.map((r: any) => r.page)], [1, ["https://alpha.example/a/"]]);
 
+  await db.prepare("DELETE FROM ms_observations WHERE metric_id = 'gsc_position' AND json_extract(dimensions_json, '$.scope') = 'Breakdown'").run();
+  const none = (await call("admin", breakdown)).json;
+  assert.deepEqual([none.withheldRows, none.rows], [2, []]);
+
   // A day without its position is unknown, not a day with zero impressions.
   await db.prepare("DELETE FROM ms_observations WHERE metric_id = 'gsc_position' AND window_start = ? AND json_extract(dimensions_json, '$.scope') = 'Property'").bind(day(3)).run();
   const partial = (await call("admin", summary)).json.sites[0];

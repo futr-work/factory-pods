@@ -284,14 +284,17 @@ export async function searchBreakdown(db: PodStorage, input: SearchBreakdownInpu
            MAX(clicks IS NULL OR impressions IS NULL OR weighted IS NULL) AS incomplete
          FROM paired GROUP BY label
        )
-       SELECT *, (SELECT COUNT(*) FROM grouped WHERE incomplete) AS incomplete_labels
-       FROM grouped WHERE impressions > 0 ORDER BY incomplete ASC, impressions DESC, label ASC LIMIT ?`
+       SELECT withheld.total AS withheld, grouped.*
+       FROM (SELECT COUNT(*) AS total FROM grouped WHERE incomplete) AS withheld
+       LEFT JOIN grouped ON NOT grouped.incomplete AND grouped.impressions > 0
+       ORDER BY impressions DESC, label ASC LIMIT ?`
     )
     .bind(tenantId, resourceId, SOURCE, period.previousStart, period.windowEnd, SEARCH_TYPE, period.windowStart, limit)
     .all<any>();
   // A label missing one of its paired values is withheld and counted, never shown with a partial sum.
-  const withheldRows = Number(res.results?.[0]?.incomplete_labels ?? 0);
-  const rows = (res.results || []).filter((row) => !row.incomplete);
+  // The join always returns the count, so an empty list with withheld rows never looks like an empty site.
+  const withheldRows = Number(res.results?.[0]?.withheld ?? 0);
+  const rows = (res.results || []).filter((row) => row.label !== null);
 
   const related = new Map<string, string>();
   if (rows.length > 0) {
