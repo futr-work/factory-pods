@@ -18,6 +18,7 @@ import {
   NotFoundError,
   ValidationError,
 } from "./service.js";
+import { searchBreakdown, searchSummary } from "./search-summary.js";
 import { renderPodUiHtml } from "./ui.js";
 import { MeasurementCollectorScheduler } from "./collectors/scheduler.js";
 import { AccountsPodClient, type AccountsPodFetcher } from "./collectors/accounts-client.js";
@@ -869,6 +870,23 @@ export default {
             offset: url.searchParams.get("offset") ? Number(url.searchParams.get("offset")) : undefined,
           });
           return jsonResponse(result, 200);
+        }
+
+        // GET /api/measurement/search/summary and /search/breakdown (read-only Search Console period comparison)
+        if (method === "GET" && (url.pathname === "/api/measurement/search/summary" || url.pathname === "/api/measurement/search/breakdown")) {
+          const param = (name: string) => url.searchParams.get(name)?.trim() || undefined;
+          const number = (name: string) => (param(name) === undefined ? undefined : Number(param(name)));
+          const tenantId = param("tenantId") ?? "";
+          const resourceId = param("resourceId");
+          const { denied } = await resolveAndAuthorize(request, env, { tenantId, resourceId, action: "read" });
+          if (denied) return denied;
+          const input = { tenantId, resourceId, windowEnd: param("windowEnd"), days: number("days") };
+          return jsonResponse(
+            url.pathname.endsWith("/summary")
+              ? await searchSummary(db, input)
+              : await searchBreakdown(db, { ...input, resourceId: resourceId ?? "", by: param("by") ?? "page", limit: number("limit") }),
+            200
+          );
         }
 
         // GET /api/measurement/coverage
