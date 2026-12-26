@@ -8,14 +8,15 @@ import { canonicalJson, ValidationError } from "./service.js";
  * Site totals come only from `scope: Property` rows, which are the totals Search Console reports.
  * Page and query figures come from `scope: Breakdown` rows. Search Console withholds rare queries and
  * the collector caps rows per day, so those figures cover identified searches and can be below the site total.
- * A period with uncollected days has no comparable previous value: missing is reported, never zero.
+ * A day counts as collected only with a complete set of property values, or when Search Console reported no
+ * data for it. A period with uncollected days has no comparable previous value: missing is reported, never zero.
  */
 
 const SOURCE = "gsc_api";
 const SEARCH_TYPE = "web";
 const CLICKS_KEY = "gsc:gsc_clicks:v1:count:UTC:daily";
+const IMPRESSIONS_KEY = "gsc:gsc_impressions:v1:count:UTC:daily";
 const POSITION_KEY = "gsc:gsc_position:v1:position:UTC:daily";
-const COLLECTED = "('successful', 'partial', 'zero')";
 const DAY_MS = 86_400_000;
 const LATEST_FIRST = "source_revision DESC, created_at DESC, record_seq DESC";
 
@@ -74,24 +75,7 @@ function totals(clicks: number, impressions: number, weighted: number): SearchTo
   };
 }
 
-async function resolvePeriod(db: PodStorage, tenantId: string, input: SearchSummaryInput): Promise<SearchPeriod | null> {
-  const days = requireInt(input.days, "days", 28, 7, 90);
-  let windowEnd = input.windowEnd?.trim();
-  if (windowEnd) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(windowEnd) || !Number.isFinite(Date.parse(windowEnd)) || shiftDay(windowEnd, 0) !== windowEnd) {
-      throw new ValidationError("'windowEnd' must be a calendar date (YYYY-MM-DD)");
-    }
-  } else {
-    const row = await db
-      .prepare(
-        `SELECT MAX(window_end) AS latest FROM ms_coverage
-         WHERE tenant_id = ? AND source = ? AND status IN ${COLLECTED}${input.resourceId ? " AND resource_id = ?" : ""}`
-      )
-      .bind(tenantId, SOURCE, ...(input.resourceId ? [input.resourceId] : []))
-      .first<{ latest: string | null }>();
-    if (!row?.latest) return null;
-    windowEnd = row.latest;
-  }
+function periodEnding(windowEnd: string, days: number): SearchPeriod {
   return {
     windowStart: shiftDay(windowEnd, 1 - days),
     windowEnd,
@@ -101,132 +85,148 @@ async function resolvePeriod(db: PodStorage, tenantId: string, input: SearchSumm
   };
 }
 
-/** Distinct collected days per resource, split into the current and previous period. */
-async function collectedDays(
-  db: PodStorage,
-  tenantId: string,
-  resourceId: string | undefined,
-  period: SearchPeriod
-): Promise<Map<string, { current: number; previous: number }>> {
-  const res = await db
-    .prepare(
-      `SELECT resource_id, window_start, window_end FROM ms_coverage
-       WHERE tenant_id = ? AND source = ? AND status IN ${COLLECTED}
-         AND window_end >= ? AND window_start <= ?${resourceId ? " AND resource_id = ?" : ""}`
-    )
-    .bind(tenantId, SOURCE, period.previousStart, period.windowEnd, ...(resourceId ? [resourceId] : []))
-    .all<{ resource_id: string; window_start: string; window_end: string }>();
-  const seen = new Map<string, Set<string>>();
-  for (const row of res.results || []) {
-    const set = seen.get(row.resource_id) ?? new Set<string>();
-    seen.set(row.resource_id, set);
-    const last = row.window_end < period.windowEnd ? row.window_end : period.windowEnd;
-    for (let day = row.window_start > period.previousStart ? row.window_start : period.previousStart; day <= last; day = shiftDay(day, 1)) {
-      set.add(day);
-    }
-  }
-  return new Map(
-    Array.from(seen, ([id, set]) => {
-      const current = Array.from(set).filter((day) => day >= period.windowStart).length;
-      return [id, { current, previous: set.size - current }];
-    })
-  );
+interface PropertyDay {
+  clicks: number;
+  impressions: number;
+  weighted: number;
+  truncated: boolean;
 }
 
-export async function searchSummary(db: PodStorage, input: SearchSummaryInput) {
-  const tenantId = requireId(input.tenantId, "tenantId");
-  const resourceId = input.resourceId === undefined ? undefined : requireId(input.resourceId, "resourceId");
-  const period = await resolvePeriod(db, tenantId, { ...input, resourceId });
-  const resources = await db
-    .prepare(
-      `SELECT resource_id FROM ms_resources
-       WHERE tenant_id = ? AND resource_type = 'site'${resourceId ? " AND resource_id = ?" : ""} ORDER BY resource_id`
-    )
-    .bind(tenantId, ...(resourceId ? [resourceId] : []))
-    .all<{ resource_id: string }>();
-  const ids = (resources.results || []).map((row) => row.resource_id);
-  const base = { tenantId, source: SOURCE, searchType: SEARCH_TYPE, period };
-  if (!period) {
-    return { ...base, sites: ids.map((id) => ({ resourceId: id, collectedDays: { current: 0, previous: 0 }, current: null, previous: null, truncatedDays: 0, daily: [] })) };
-  }
+interface PropertyData {
+  period: SearchPeriod | null;
+  /** Complete collected days per resource, oldest first. */
+  sites: Map<string, Array<[string, PropertyDay]>>;
+}
 
-  // The exact property dimensions hash keeps this on idx_ms_obs_compat instead of scanning every breakdown row;
-  // unary plus stops the planner from preferring the date index.
-  const hash = await sha256Hex(canonicalJson({ scope: "Property", search_type: SEARCH_TYPE, value_status: "measured" }));
+function propertyHash(): Promise<string> {
+  return sha256Hex(canonicalJson({ scope: "Property", search_type: SEARCH_TYPE, value_status: "measured" }));
+}
+
+// The exact dimensions hash keeps property reads on idx_ms_obs_compat instead of scanning every breakdown row;
+// unary plus stops the planner from preferring a date index that would read all of them.
+const PROPERTY_ROWS = (resourceId?: string) => `
+  FROM ms_resources r CROSS JOIN ms_observations o
+  WHERE r.tenant_id = ? AND r.resource_type = 'site'${resourceId ? " AND r.resource_id = ?" : ""}
+    AND o.tenant_id = r.tenant_id AND o.resource_id = r.resource_id AND o.metric_id = ?
+    AND o.comparability_key = ? AND o.dimensions_hash = ? AND +o.source = ? AND o.window_start = o.window_end`;
+
+async function readProperty(db: PodStorage, tenantId: string, resourceId: string | undefined, input: SearchSummaryInput): Promise<PropertyData> {
+  const days = requireInt(input.days, "days", 28, 7, 90);
+  const hash = await propertyHash();
+  const scope = [tenantId, ...(resourceId ? [resourceId] : [])];
+  const zeroDays = `FROM ms_coverage WHERE tenant_id = ?${resourceId ? " AND resource_id = ?" : ""} AND source = ? AND status = 'zero' AND window_start = window_end`;
+  let windowEnd = input.windowEnd?.trim();
+  if (windowEnd) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(windowEnd) || !Number.isFinite(Date.parse(windowEnd)) || shiftDay(windowEnd, 0) !== windowEnd) {
+      throw new ValidationError("'windowEnd' must be a calendar date (YYYY-MM-DD)");
+    }
+  } else {
+    const [measured, zero] = await Promise.all([
+      db
+        .prepare(`SELECT MAX(o.window_start) AS latest ${PROPERTY_ROWS(resourceId)}`)
+        .bind(...scope, "gsc_clicks", CLICKS_KEY, hash, SOURCE)
+        .first<{ latest: string | null }>(),
+      db.prepare(`SELECT MAX(window_start) AS latest ${zeroDays}`).bind(...scope, SOURCE).first<{ latest: string | null }>(),
+    ]);
+    windowEnd = [measured?.latest ?? "", zero?.latest ?? ""].sort()[1];
+    if (!windowEnd) return { period: null, sites: new Map() };
+  }
+  const period = periodEnding(windowEnd, days);
+
   const read = async (metricId: string, comparabilityKey: string) =>
     (
       await db
         .prepare(
           `WITH ranked AS (
-             SELECT o.resource_id, o.window_start AS day, o.numerator, o.denominator, o.exclusions_json,
-                    ROW_NUMBER() OVER (PARTITION BY o.resource_id, o.window_start ORDER BY o.source_revision DESC, o.created_at DESC, o.record_seq DESC) AS rank
-             FROM ms_resources r CROSS JOIN ms_observations o
-             WHERE r.tenant_id = ? AND r.resource_type = 'site'${resourceId ? " AND r.resource_id = ?" : ""}
-               AND o.tenant_id = r.tenant_id AND o.resource_id = r.resource_id AND o.metric_id = ?
-               AND o.comparability_key = ? AND o.dimensions_hash = ? AND +o.source = ?
-               AND o.window_start = o.window_end AND +o.window_start >= ? AND +o.window_end <= ?
+             SELECT o.resource_id, o.window_start AS day, o.numerator, o.exclusions_json,
+                    ROW_NUMBER() OVER (PARTITION BY o.resource_id, o.window_start
+                      ORDER BY o.source_revision DESC, o.created_at DESC, o.record_seq DESC) AS place
+             ${PROPERTY_ROWS(resourceId)} AND +o.window_start >= ? AND +o.window_end <= ?
            )
-           SELECT resource_id, day, numerator, denominator, exclusions_json FROM ranked WHERE rank = 1 ORDER BY resource_id, day`
+           SELECT resource_id, day, numerator, exclusions_json FROM ranked WHERE place = 1`
         )
-        .bind(
-          tenantId,
-          ...(resourceId ? [resourceId] : []),
-          metricId,
-          comparabilityKey,
-          hash,
-          SOURCE,
-          period.previousStart,
-          period.windowEnd
-        )
-        .all<{ resource_id: string; day: string; numerator: number; denominator: number | null; exclusions_json: string | null }>()
+        .bind(...scope, metricId, comparabilityKey, hash, SOURCE, period.previousStart, period.windowEnd)
+        .all<{ resource_id: string; day: string; numerator: number | null; exclusions_json: string | null }>()
     ).results || [];
-  const [clickRows, positionRows, covered] = await Promise.all([
+  const [clicks, impressions, positions, zeros] = await Promise.all([
     read("gsc_clicks", CLICKS_KEY),
+    read("gsc_impressions", IMPRESSIONS_KEY),
     read("gsc_position", POSITION_KEY),
-    collectedDays(db, tenantId, resourceId, period),
+    db
+      .prepare(`SELECT resource_id, window_start AS day ${zeroDays} AND window_start >= ? AND window_end <= ?`)
+      .bind(...scope, SOURCE, period.previousStart, period.windowEnd)
+      .all<{ resource_id: string; day: string }>(),
   ]);
 
-  type Day = { clicks: number; impressions: number; weighted: number; truncated: boolean };
-  const bySite = new Map<string, Map<string, Day>>();
-  const slot = (id: string, day: string): Day => {
-    const site = bySite.get(id) ?? new Map<string, Day>();
-    bySite.set(id, site);
-    const value = site.get(day) ?? { clicks: 0, impressions: 0, weighted: 0, truncated: false };
-    site.set(day, value);
-    return value;
+  const key = (row: { resource_id: string; day: string }) => `${row.day}|${row.resource_id}`;
+  const impressionsAt = new Map(impressions.map((row) => [key(row), row.numerator]));
+  const weightedAt = new Map(positions.map((row) => [key(row), row.numerator]));
+  const collected = new Map<string, Map<string, PropertyDay>>();
+  const put = (row: { resource_id: string; day: string }, value: PropertyDay) => {
+    const site = collected.get(row.resource_id) ?? new Map<string, PropertyDay>();
+    collected.set(row.resource_id, site.set(row.day, value));
   };
-  for (const row of clickRows) {
-    const day = slot(row.resource_id, row.day);
-    day.clicks = Number(row.numerator ?? 0);
-    day.truncated = !!row.exclusions_json && row.exclusions_json.includes("breakdown_truncated");
+  for (const row of zeros.results || []) put(row, { clicks: 0, impressions: 0, weighted: 0, truncated: false });
+  for (const row of clicks) {
+    const shown = impressionsAt.get(key(row));
+    const weighted = weightedAt.get(key(row));
+    // An incomplete set stays uncollected. Position is legitimately absent only when nothing was shown.
+    if (typeof row.numerator !== "number" || typeof shown !== "number" || (shown > 0 && typeof weighted !== "number")) {
+      collected.get(row.resource_id)?.delete(row.day);
+      continue;
+    }
+    put(row, {
+      clicks: row.numerator,
+      impressions: shown,
+      weighted: weighted ?? 0,
+      truncated: !!row.exclusions_json && row.exclusions_json.includes("breakdown_truncated"),
+    });
   }
-  for (const row of positionRows) {
-    const day = slot(row.resource_id, row.day);
-    day.weighted = Number(row.numerator ?? 0);
-    day.impressions = Number(row.denominator ?? 0);
-  }
+  return { period, sites: new Map(Array.from(collected, ([id, site]) => [id, Array.from(site).sort(([a], [b]) => (a < b ? -1 : 1))])) };
+}
 
+function comparePeriods(period: SearchPeriod | null, days: Array<[string, PropertyDay]>) {
+  const current = period ? days.filter(([day]) => day >= period.windowStart) : [];
+  const previous = period ? days.filter(([day]) => day < period.windowStart) : [];
+  const sum = (rows: Array<[string, PropertyDay]>) =>
+    totals(
+      rows.reduce((n, [, d]) => n + d.clicks, 0),
+      rows.reduce((n, [, d]) => n + d.impressions, 0),
+      rows.reduce((n, [, d]) => n + d.weighted, 0)
+    );
+  const complete = !!period && current.length === period.days && previous.length === period.days;
   return {
-    ...base,
-    sites: ids.map((id) => {
-      const collected = covered.get(id) ?? { current: 0, previous: 0 };
-      const days = Array.from(bySite.get(id) ?? new Map<string, Day>()).sort(([a], [b]) => (a < b ? -1 : 1));
-      const sum = (rows: Array<[string, Day]>) =>
-        totals(
-          rows.reduce((n, [, d]) => n + d.clicks, 0),
-          rows.reduce((n, [, d]) => n + d.impressions, 0),
-          rows.reduce((n, [, d]) => n + d.weighted, 0)
-        );
-      const current = days.filter(([day]) => day >= period.windowStart);
+    collectedDays: { current: current.length, previous: previous.length },
+    // Days whose page and query rows hit the collection limit. Property totals are unaffected.
+    truncatedDays: { current: current.filter(([, d]) => d.truncated).length, previous: previous.filter(([, d]) => d.truncated).length },
+    current: current.length > 0 ? sum(current) : null,
+    previous: complete ? sum(previous) : null,
+  };
+}
+
+export async function searchSummary(db: PodStorage, input: SearchSummaryInput) {
+  const tenantId = requireId(input.tenantId, "tenantId");
+  const resourceId = input.resourceId === undefined ? undefined : requireId(input.resourceId, "resourceId");
+  const [{ period, sites }, resources] = await Promise.all([
+    readProperty(db, tenantId, resourceId, input),
+    db
+      .prepare(
+        `SELECT resource_id FROM ms_resources
+         WHERE tenant_id = ? AND resource_type = 'site'${resourceId ? " AND resource_id = ?" : ""} ORDER BY resource_id`
+      )
+      .bind(tenantId, ...(resourceId ? [resourceId] : []))
+      .all<{ resource_id: string }>(),
+  ]);
+  return {
+    tenantId,
+    source: SOURCE,
+    searchType: SEARCH_TYPE,
+    period,
+    sites: (resources.results || []).map(({ resource_id: id }) => {
+      const days = sites.get(id) ?? [];
       return {
         resourceId: id,
-        collectedDays: collected,
-        current: collected.current > 0 ? sum(current) : null,
-        previous:
-          collected.current === period.days && collected.previous === period.days
-            ? sum(days.filter(([day]) => day < period.windowStart))
-            : null,
-        truncatedDays: current.filter(([, d]) => d.truncated).length,
+        ...comparePeriods(period, days),
         daily: resourceId ? days.map(([date, d]) => ({ date, clicks: d.clicks, impressions: d.impressions })) : [],
       };
     }),
@@ -240,27 +240,32 @@ export async function searchBreakdown(db: PodStorage, input: SearchBreakdownInpu
   const by = input.by;
   const other = by === "page" ? "query" : "page";
   const limit = requireInt(input.limit, "limit", 100, 1, 500);
-  const period = await resolvePeriod(db, tenantId, { ...input, resourceId });
-  const base = { tenantId, resourceId, source: SOURCE, searchType: SEARCH_TYPE, by, period, basis: "identified_searches" as const };
-  if (!period) return { ...base, collectedDays: { current: 0, previous: 0 }, rows: [] };
-
-  const collected = (await collectedDays(db, tenantId, resourceId, period)).get(resourceId) ?? { current: 0, previous: 0 };
-  const comparable = collected.current === period.days && collected.previous === period.days;
+  const property = await readProperty(db, tenantId, resourceId, input);
+  const period = property.period;
+  const { collectedDays, truncatedDays, previous } = comparePeriods(period, property.sites.get(resourceId) ?? []);
+  const base = {
+    tenantId, resourceId, source: SOURCE, searchType: SEARCH_TYPE, by, period, basis: "identified_searches" as const, collectedDays, truncatedDays,
+  };
+  if (!period) return { ...base, rows: [] };
+  // A row missing from a capped day is unknown, so capped periods cannot be compared row by row.
+  const comparable = previous !== null && truncatedDays.current === 0 && truncatedDays.previous === 0;
   // `by` and `other` are the two literals checked above, never caller text.
   const ranked = (metrics: string) => `
     WITH ranked AS (
       SELECT metric_id, window_start AS day, numerator, denominator,
              json_extract(dimensions_json, '$.${by}') AS label, json_extract(dimensions_json, '$.${other}') AS related,
-             ROW_NUMBER() OVER (PARTITION BY metric_id, window_start, dimensions_hash ORDER BY ${LATEST_FIRST}) AS rank
+             ROW_NUMBER() OVER (PARTITION BY metric_id, window_start, dimensions_hash ORDER BY ${LATEST_FIRST}) AS place
       FROM ms_observations
       WHERE tenant_id = ? AND resource_id = ? AND metric_id IN (${metrics}) AND source = ?
+        AND comparability_key IN ('${CLICKS_KEY}', '${POSITION_KEY}')
         AND window_start = window_end AND window_start >= ? AND window_end <= ?
         AND json_extract(dimensions_json, '$.scope') = 'Breakdown' AND json_extract(dimensions_json, '$.search_type') = ?
+        AND json_extract(dimensions_json, '$.value_status') = 'measured'
     )`;
   const res = await db
     .prepare(
       `${ranked("'gsc_clicks', 'gsc_position'")}, periods AS (
-         SELECT label, metric_id, numerator, denominator, day >= ? AS is_current FROM ranked WHERE rank = 1 AND label IS NOT NULL
+         SELECT label, metric_id, numerator, denominator, day >= ? AS is_current FROM ranked WHERE place = 1 AND label IS NOT NULL
        )
        SELECT label,
          SUM(CASE WHEN is_current AND metric_id = 'gsc_clicks' THEN numerator ELSE 0 END) AS clicks,
@@ -281,7 +286,7 @@ export async function searchBreakdown(db: PodStorage, input: SearchBreakdownInpu
       .prepare(
         `${ranked("'gsc_position'")}, grouped AS (
            SELECT label, related, SUM(denominator) AS impressions FROM ranked
-           WHERE rank = 1 AND related IS NOT NULL AND label IN (SELECT value FROM json_each(?)) GROUP BY label, related
+           WHERE place = 1 AND related IS NOT NULL AND label IN (SELECT value FROM json_each(?)) GROUP BY label, related
          ), best AS (
            SELECT label, related, ROW_NUMBER() OVER (PARTITION BY label ORDER BY impressions DESC, related ASC) AS place FROM grouped
          )
@@ -294,7 +299,6 @@ export async function searchBreakdown(db: PodStorage, input: SearchBreakdownInpu
 
   return {
     ...base,
-    collectedDays: collected,
     rows: rows.map((r) => ({
       [by]: String(r.label),
       [by === "page" ? "topQuery" : "topPage"]: related.get(r.label) ?? null,

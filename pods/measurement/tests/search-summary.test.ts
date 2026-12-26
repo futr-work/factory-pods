@@ -85,6 +85,18 @@ async function harness(collected: number[], maxRowsPerWindow = 100) {
   return { db, call };
 }
 
+/** Copies stored rows with some columns replaced, as a later correction, other version or other tenant would. */
+async function revise(db: any, metric: string, scope: string, on: string, changes: Record<string, string>) {
+  const cols = (await db.prepare("SELECT name FROM pragma_table_info('ms_observations') WHERE name <> 'record_seq'").bind().all()).results.map((r: any) => r.name);
+  const tag = `'${Object.values(changes).join("").replace(/\W/g, "")}-' || obs_id`;
+  const swap: Record<string, string> = { obs_id: tag, idempotency_key: tag, ...changes };
+  await db
+    .prepare(`INSERT INTO ms_observations (${cols.join(",")}) SELECT ${cols.map((c: string) => swap[c] ?? c).join(",")} FROM ms_observations
+              WHERE metric_id = ? AND window_start = ? AND json_extract(dimensions_json, '$.scope') = ?`)
+    .bind(metric, on, scope)
+    .run();
+}
+
 const range = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => from + i);
 const near = (actual: number, expected: number) => assert.ok(Math.abs(actual - expected) < 1e-6, `${actual} != ${expected}`);
 
@@ -101,7 +113,7 @@ test("summary uses property totals, compares complete periods, and keeps uncolle
   assert.equal(alpha.previous.clicks, 35);
   near(alpha.previous.position, 8);
   assert.deepEqual(alpha.daily, []);
-  assert.deepEqual(beta, { resourceId: "site:beta.example", collectedDays: { current: 0, previous: 0 }, current: null, previous: null, truncatedDays: 0, daily: [] });
+  assert.deepEqual(beta, { resourceId: "site:beta.example", collectedDays: { current: 0, previous: 0 }, truncatedDays: { current: 0, previous: 0 }, current: null, previous: null, daily: [] });
 
   const one = await call("admin", `search/summary?tenantId=${TENANT}&days=7&resourceId=site:alpha.example`);
   assert.equal(one.json.sites.length, 1);
@@ -109,13 +121,7 @@ test("summary uses property totals, compares complete periods, and keeps uncolle
   assert.deepEqual(one.json.sites[0].daily[13], { date: day(13), clicks: 10, impressions: 200 });
 
   // A corrected revision replaces the day; it is never added to it.
-  const cols = (await db.prepare("SELECT name FROM pragma_table_info('ms_observations') WHERE name <> 'record_seq'").bind().all<any>()).results!.map((r: any) => r.name);
-  const swap: Record<string, string> = { obs_id: "'corrected'", idempotency_key: "'corrected'", source_revision: "2", numerator: "17", value_num: "17" };
-  await db
-    .prepare(`INSERT INTO ms_observations (${cols.join(",")}) SELECT ${cols.map((c: string) => swap[c] ?? c).join(",")} FROM ms_observations
-              WHERE metric_id = 'gsc_clicks' AND window_start = ? AND json_extract(dimensions_json, '$.scope') = 'Property'`)
-    .bind(day(13))
-    .run();
+  await revise(db, "gsc_clicks", "Property", day(13), { numerator: "17", source_revision: "2" });
   const corrected = await call("admin", `search/summary?tenantId=${TENANT}&days=7`);
   assert.equal(corrected.json.sites[0].current.clicks, 77);
 });
@@ -146,7 +152,7 @@ test("a missing day withholds the comparison, and row-limited days are counted",
 
   const limited = await harness(range(7, 14), 1);
   const capped = await limited.call("admin", `search/summary?tenantId=${TENANT}&days=7`);
-  assert.equal(capped.json.sites[0].truncatedDays, 7);
+  assert.equal(capped.json.sites[0].truncatedDays.current, 7);
   assert.equal(capped.json.sites[0].current.clicks, 70);
 });
 
@@ -165,4 +171,47 @@ test("scope, input and empty stores fail closed", async () => {
     assert.equal((await call("admin", `search/breakdown?${alpha}&${bad}`)).status, 400, bad);
   }
   assert.equal((await call("admin", `search/breakdown?tenantId=${TENANT}`)).status, 400);
+});
+
+test("incomplete, incompatible, non-web and other-tenant rows never change the figures", async () => {
+  const { db, call } = await harness(range(0, 14));
+  const summary = `search/summary?tenantId=${TENANT}&days=7`;
+  const breakdown = `search/breakdown?tenantId=${TENANT}&days=7&resourceId=site:alpha.example`;
+  const before = [(await call("admin", summary)).json, (await call("admin", breakdown)).json];
+  db.exec("PRAGMA foreign_keys = OFF");
+  for (const metric of ["gsc_clicks", "gsc_impressions", "gsc_position"]) {
+    for (const scope of ["Property", "Breakdown"]) {
+      await revise(db, metric, scope, day(12), { tenant_id: "'tenant-b'", numerator: "999" });
+      await revise(db, metric, scope, day(12), { comparability_key: "'gsc:other:v2'", numerator: "998", source_revision: "9" });
+      const image = `json_set(dimensions_json, '$.search_type', 'image')`;
+      await revise(db, metric, scope, day(12), { dimensions_json: image, dimensions_hash: "'image-' || dimensions_hash", window_start: `'${day(20)}'`, window_end: `'${day(20)}'` });
+    }
+  }
+  await db.prepare("INSERT INTO ms_coverage (tenant_id, resource_id, source, window_start, window_end, status, updated_at) VALUES (?, 'site:alpha.example', 'gsc_api', ?, ?, 'successful', 1)").bind(TENANT, day(20), day(20)).run();
+  assert.deepEqual([(await call("admin", summary)).json, (await call("admin", breakdown)).json], before);
+
+  await revise(db, "gsc_clicks", "Breakdown", day(13), { numerator: "0", source_revision: "2" });
+  assert.equal((await call("admin", breakdown)).json.rows[0].current.clicks, 30);
+
+  // A day without its position is unknown, not a day with zero impressions.
+  await db.prepare("DELETE FROM ms_observations WHERE metric_id = 'gsc_position' AND window_start = ? AND json_extract(dimensions_json, '$.scope') = 'Property'").bind(day(3)).run();
+  const partial = (await call("admin", summary)).json.sites[0];
+  assert.deepEqual(partial.collectedDays, { current: 7, previous: 6 });
+  assert.equal(partial.previous, null);
+});
+
+test("days with no data count as collected zeros, and capped rows are not compared", async () => {
+  const { db, call } = await harness(range(7, 14));
+  for (const offset of range(0, 7)) {
+    await db.prepare("INSERT INTO ms_coverage (tenant_id, resource_id, source, window_start, window_end, status, updated_at) VALUES (?, 'site:alpha.example', 'gsc_api', ?, ?, 'zero', 1)").bind(TENANT, day(offset), day(offset)).run();
+  }
+  const zero = (await call("admin", `search/summary?tenantId=${TENANT}&days=7`)).json.sites[0];
+  assert.deepEqual(zero.previous, { clicks: 0, impressions: 0, ctr: null, position: null });
+
+  const capped = await harness(range(0, 14), 1);
+  const summary = (await capped.call("admin", `search/summary?tenantId=${TENANT}&days=7`)).json.sites[0];
+  assert.equal(summary.previous.clicks, 35);
+  const pages = (await capped.call("admin", `search/breakdown?tenantId=${TENANT}&days=7&resourceId=site:alpha.example`)).json;
+  assert.deepEqual(pages.truncatedDays, { current: 7, previous: 7 });
+  assert.equal(pages.rows[0].previous, null);
 });
