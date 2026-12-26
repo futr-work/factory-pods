@@ -128,18 +128,19 @@ test("summary uses property totals, compares complete periods, and keeps uncolle
 
 test("breakdown ranks pages and queries from identified searches with their top counterpart", async () => {
   const { call } = await harness(range(0, 14));
-  const pages = await call("admin", `search/breakdown?tenantId=${TENANT}&days=7&resourceId=site:alpha.example&by=page`);
+  const pages = await call("admin", `search/breakdown?tenantId=${TENANT}&days=7&resourceId=site:alpha.example`);
   assert.equal(pages.status, 200);
   assert.equal(pages.json.basis, "identified_searches");
-  assert.deepEqual(pages.json.rows.map((r: any) => [r.page, r.topQuery, r.current.clicks, r.current.impressions]), [
+  assert.deepEqual(pages.json.pages.rows.map((r: any) => [r.page, r.topQuery, r.current.clicks, r.current.impressions]), [
     ["https://alpha.example/a/", "big query", 35, 840],
     ["https://alpha.example/b/", "big query", 7, 210],
   ]);
-  near(pages.json.rows[0].current.position, (100 * 5 + 20 * 2) / 120);
-  assert.equal(pages.json.rows[0].previous.clicks, 21);
+  near(pages.json.pages.rows[0].current.position, (100 * 5 + 20 * 2) / 120);
+  assert.equal(pages.json.pages.rows[0].previous.clicks, 21);
 
-  const queries = await call("admin", `search/breakdown?tenantId=${TENANT}&days=7&resourceId=site:alpha.example&by=query&limit=1`);
-  assert.deepEqual(queries.json.rows.map((r: any) => [r.query, r.topPage, r.current.clicks]), [["big query", "https://alpha.example/a/", 28]]);
+  const one = await call("admin", `search/breakdown?tenantId=${TENANT}&days=7&resourceId=site:alpha.example&limit=1`);
+  assert.equal(one.json.pages.rows.length, 1);
+  assert.deepEqual(one.json.queries.rows.map((r: any) => [r.query, r.topPage, r.current.clicks]), [["big query", "https://alpha.example/a/", 28]]);
 });
 
 test("a missing day withholds the comparison, and row-limited days are counted", async () => {
@@ -148,7 +149,7 @@ test("a missing day withholds the comparison, and row-limited days are counted",
   assert.deepEqual(summary.json.sites[0].collectedDays, { current: 7, previous: 6 });
   assert.equal(summary.json.sites[0].previous, null);
   const pages = await gap.call("admin", `search/breakdown?tenantId=${TENANT}&days=7&resourceId=site:alpha.example`);
-  assert.equal(pages.json.rows[0].previous, null);
+  assert.equal(pages.json.pages.rows[0].previous, null);
 
   const limited = await harness(range(7, 14), 1);
   const capped = await limited.call("admin", `search/summary?tenantId=${TENANT}&days=7`);
@@ -167,7 +168,7 @@ test("scope, input and empty stores fail closed", async () => {
     assert.equal((await call("beta-only", path)).status, 403, path);
     assert.equal((await call("other", path)).status, 403, path);
   }
-  for (const bad of ["days=1", "days=x", "windowEnd=2026-02-30", "by=country", "limit=501"]) {
+  for (const bad of ["days=1", "days=x", "windowEnd=2026-02-30", "limit=501"]) {
     assert.equal((await call("admin", `search/breakdown?${alpha}&${bad}`)).status, 400, bad);
   }
   assert.equal((await call("admin", `search/breakdown?tenantId=${TENANT}`)).status, 400);
@@ -191,14 +192,14 @@ test("incomplete, incompatible, non-web and other-tenant rows never change the f
   assert.deepEqual([(await call("admin", summary)).json, (await call("admin", breakdown)).json], before);
 
   await revise(db, "gsc_clicks", "Breakdown", day(13), { numerator: "0", source_revision: "2" });
-  assert.equal((await call("admin", breakdown)).json.rows[0].current.clicks, 30);
+  assert.equal((await call("admin", breakdown)).json.pages.rows[0].current.clicks, 30);
 
   await db.prepare("DELETE FROM ms_observations WHERE metric_id = 'gsc_clicks' AND window_start = ? AND json_extract(dimensions_json, '$.page') LIKE '%/b/'").bind(day(12)).run();
-  const unpaired = (await call("admin", breakdown)).json;
+  const unpaired = (await call("admin", breakdown)).json.pages;
   assert.deepEqual([unpaired.withheldRows, unpaired.rows.map((r: any) => r.page)], [1, ["https://alpha.example/a/"]]);
 
   await db.prepare("DELETE FROM ms_observations WHERE metric_id = 'gsc_position' AND json_extract(dimensions_json, '$.scope') = 'Breakdown'").run();
-  const none = (await call("admin", breakdown)).json;
+  const none = (await call("admin", breakdown)).json.pages;
   assert.deepEqual([none.withheldRows, none.rows], [2, []]);
 
   // A day without its position is unknown, not a day with zero impressions.
@@ -227,5 +228,5 @@ test("days with no data count as collected zeros, and capped rows are not compar
   assert.equal(summary.previous.clicks, 35);
   const pages = (await capped.call("admin", `search/breakdown?tenantId=${TENANT}&days=7&resourceId=site:alpha.example`)).json;
   assert.deepEqual(pages.truncatedDays, { current: 7, previous: 7 });
-  assert.equal(pages.rows[0].previous, null);
+  assert.equal(pages.pages.rows[0].previous, null);
 });
