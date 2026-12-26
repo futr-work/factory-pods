@@ -252,75 +252,68 @@ export async function searchBreakdown(db: PodStorage, input: SearchBreakdownInpu
   if (!period) return { ...base, withheldRows: 0, rows: [] };
   // A row missing from a capped day is unknown, so capped periods cannot be compared row by row.
   const comparable = previous !== null && truncatedDays.current === 0 && truncatedDays.previous === 0;
-  // `by` and `other` are the two literals checked above, never caller text.
-  const ranked = (metrics: string) => `
-    WITH ranked AS (
-      SELECT metric_id, window_start AS day, dimensions_hash, numerator, denominator,
-             json_extract(dimensions_json, '$.${by}') AS label, json_extract(dimensions_json, '$.${other}') AS related,
-             ROW_NUMBER() OVER (PARTITION BY metric_id, window_start, dimensions_hash ORDER BY ${LATEST_FIRST}) AS place
-      FROM ms_observations
-      WHERE tenant_id = ? AND resource_id = ? AND metric_id IN (${metrics}) AND source = ?
-        AND comparability_key IN ('${CLICKS_KEY}', '${POSITION_KEY}')
-        AND window_start = window_end AND window_start >= ? AND window_end <= ?
-        AND json_extract(dimensions_json, '$.scope') = 'Breakdown' AND json_extract(dimensions_json, '$.search_type') = ?
-        AND json_extract(dimensions_json, '$.value_status') = 'measured'
-    )`;
+  // One pass over the narrowest index, returning page and query pairs that are folded into labels below. Unary plus
+  // keeps the planner off the source index, which would also read the metrics not needed here. `by` and `other` are
+  // the two literals checked above, never caller text.
   const res = await db
     .prepare(
-      `${ranked("'gsc_clicks', 'gsc_position'")}, paired AS (
-         SELECT label, day >= ? AS is_current,
+      `WITH ranked AS (
+         SELECT metric_id, window_start AS day, dimensions_hash, numerator, denominator,
+                json_extract(dimensions_json, '$.${by}') AS label, json_extract(dimensions_json, '$.${other}') AS related,
+                ROW_NUMBER() OVER (PARTITION BY metric_id, window_start, dimensions_hash ORDER BY ${LATEST_FIRST}) AS place
+         FROM ms_observations
+         WHERE tenant_id = ? AND resource_id = ? AND metric_id IN ('gsc_clicks', 'gsc_position') AND +source = ?
+           AND comparability_key IN ('${CLICKS_KEY}', '${POSITION_KEY}')
+           AND window_start = window_end AND window_start >= ? AND window_end <= ?
+           AND json_extract(dimensions_json, '$.scope') = 'Breakdown' AND json_extract(dimensions_json, '$.search_type') = ?
+           AND json_extract(dimensions_json, '$.value_status') = 'measured'
+       ), paired AS (
+         SELECT label, related, day >= ? AS is_current,
            MAX(CASE WHEN metric_id = 'gsc_clicks' THEN numerator END) AS clicks,
            MAX(CASE WHEN metric_id = 'gsc_position' THEN denominator END) AS impressions,
            MAX(CASE WHEN metric_id = 'gsc_position' THEN numerator END) AS weighted
-         FROM ranked WHERE place = 1 AND label IS NOT NULL GROUP BY day, dimensions_hash, label
-       ), grouped AS (
-         SELECT label,
-           SUM(CASE WHEN is_current THEN clicks ELSE 0 END) AS clicks,
-           SUM(CASE WHEN is_current THEN impressions ELSE 0 END) AS impressions,
-           SUM(CASE WHEN is_current THEN weighted ELSE 0 END) AS weighted,
-           SUM(CASE WHEN is_current THEN 0 ELSE clicks END) AS prev_clicks,
-           SUM(CASE WHEN is_current THEN 0 ELSE impressions END) AS prev_impressions,
-           SUM(CASE WHEN is_current THEN 0 ELSE weighted END) AS prev_weighted,
-           MAX(clicks IS NULL OR impressions IS NULL OR weighted IS NULL) AS incomplete
-         FROM paired GROUP BY label
+         FROM ranked WHERE place = 1 AND label IS NOT NULL GROUP BY day, dimensions_hash
        )
-       SELECT withheld.total AS withheld, grouped.*
-       FROM (SELECT COUNT(*) AS total FROM grouped WHERE incomplete) AS withheld
-       LEFT JOIN grouped ON NOT grouped.incomplete AND grouped.impressions > 0
-       ORDER BY impressions DESC, label ASC LIMIT ?`
+       SELECT label, related, is_current, SUM(clicks) AS clicks, SUM(impressions) AS impressions, SUM(weighted) AS weighted,
+         MAX(clicks IS NULL OR impressions IS NULL OR weighted IS NULL) AS incomplete
+       FROM paired GROUP BY label, related, is_current`
     )
-    .bind(tenantId, resourceId, SOURCE, period.previousStart, period.windowEnd, SEARCH_TYPE, period.windowStart, limit)
+    .bind(
+      tenantId, resourceId, SOURCE,
+      comparable ? period.previousStart : period.windowStart, // Rows that cannot be compared are not read.
+      period.windowEnd, SEARCH_TYPE, period.windowStart
+    )
     .all<any>();
-  // A label missing one of its paired values is withheld and counted, never shown with a partial sum.
-  // The join always returns the count, so an empty list with withheld rows never looks like an empty site.
-  const withheldRows = Number(res.results?.[0]?.withheld ?? 0);
-  const rows = (res.results || []).filter((row) => row.label !== null);
 
-  const related = new Map<string, string>();
-  if (rows.length > 0) {
-    const top = await db
-      .prepare(
-        `${ranked("'gsc_position'")}, grouped AS (
-           SELECT label, related, SUM(denominator) AS impressions FROM ranked
-           WHERE place = 1 AND related IS NOT NULL AND label IN (SELECT value FROM json_each(?)) GROUP BY label, related
-         ), best AS (
-           SELECT label, related, ROW_NUMBER() OVER (PARTITION BY label ORDER BY impressions DESC, related ASC) AS place FROM grouped
-         )
-         SELECT label, related FROM best WHERE place = 1`
-      )
-      .bind(tenantId, resourceId, SOURCE, period.windowStart, period.windowEnd, SEARCH_TYPE, JSON.stringify(rows.map((r) => r.label)))
-      .all<{ label: string; related: string }>();
-    for (const row of top.results || []) related.set(row.label, row.related);
+  interface Label { current: number[]; previous: number[]; incomplete: boolean; related: string | null; relatedShown: number }
+  const labels = new Map<string, Label>();
+  for (const row of res.results || []) {
+    const label = labels.get(row.label) ?? { current: [0, 0, 0], previous: [0, 0, 0], incomplete: false, related: null, relatedShown: -1 };
+    labels.set(row.label, label);
+    if (row.incomplete) label.incomplete = true;
+    const side = row.is_current ? label.current : label.previous;
+    [row.clicks, row.impressions, row.weighted].forEach((value, i) => (side[i] += Number(value ?? 0)));
+    const shown = Number(row.impressions ?? 0);
+    if (row.is_current && row.related !== null && (shown > label.relatedShown || (shown === label.relatedShown && row.related < label.related!))) {
+      label.related = row.related;
+      label.relatedShown = shown;
+    }
   }
+  // A label missing one of its paired values is withheld and counted, never shown with a partial sum.
+  const withheldRows = Array.from(labels.values()).filter((label) => label.incomplete).length;
+  const rows = Array.from(labels)
+    .filter(([, label]) => !label.incomplete && label.current[1] > 0)
+    .sort(([a, x], [b, y]) => y.current[1] - x.current[1] || (a < b ? -1 : 1))
+    .slice(0, limit);
 
   return {
     ...base,
     withheldRows,
-    rows: rows.map((r) => ({
-      [by]: String(r.label),
-      [by === "page" ? "topQuery" : "topPage"]: related.get(r.label) ?? null,
-      current: totals(Number(r.clicks), Number(r.impressions), Number(r.weighted)),
-      previous: comparable ? totals(Number(r.prev_clicks), Number(r.prev_impressions), Number(r.prev_weighted)) : null,
+    rows: rows.map(([name, label]) => ({
+      [by]: name,
+      [by === "page" ? "topQuery" : "topPage"]: label.related,
+      current: totals(label.current[0], label.current[1], label.current[2]),
+      previous: comparable ? totals(label.previous[0], label.previous[1], label.previous[2]) : null,
     })),
   };
 }
