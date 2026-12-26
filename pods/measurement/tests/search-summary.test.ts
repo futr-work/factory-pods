@@ -193,6 +193,10 @@ test("incomplete, incompatible, non-web and other-tenant rows never change the f
   await revise(db, "gsc_clicks", "Breakdown", day(13), { numerator: "0", source_revision: "2" });
   assert.equal((await call("admin", breakdown)).json.rows[0].current.clicks, 30);
 
+  await db.prepare("DELETE FROM ms_observations WHERE metric_id = 'gsc_clicks' AND window_start = ? AND json_extract(dimensions_json, '$.page') LIKE '%/b/'").bind(day(12)).run();
+  const unpaired = (await call("admin", breakdown)).json;
+  assert.deepEqual([unpaired.withheldRows, unpaired.rows.map((r: any) => r.page)], [1, ["https://alpha.example/a/"]]);
+
   // A day without its position is unknown, not a day with zero impressions.
   await db.prepare("DELETE FROM ms_observations WHERE metric_id = 'gsc_position' AND window_start = ? AND json_extract(dimensions_json, '$.scope') = 'Property'").bind(day(3)).run();
   const partial = (await call("admin", summary)).json.sites[0];
@@ -207,6 +211,12 @@ test("days with no data count as collected zeros, and capped rows are not compar
   }
   const zero = (await call("admin", `search/summary?tenantId=${TENANT}&days=7`)).json.sites[0];
   assert.deepEqual(zero.previous, { clicks: 0, impressions: 0, ctr: null, position: null });
+
+  // The same zeros prove nothing about web search once an image schedule could have written them.
+  await db.prepare("UPDATE ms_collector_schedules SET search_type = 'image'").run();
+  const ambiguous = (await call("admin", `search/summary?tenantId=${TENANT}&days=7`)).json.sites[0];
+  assert.deepEqual(ambiguous.collectedDays, { current: 7, previous: 0 });
+  assert.equal(ambiguous.previous, null);
 
   const capped = await harness(range(0, 14), 1);
   const summary = (await capped.call("admin", `search/summary?tenantId=${TENANT}&days=7`)).json.sites[0];

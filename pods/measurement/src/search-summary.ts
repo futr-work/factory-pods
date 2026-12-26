@@ -114,7 +114,10 @@ async function readProperty(db: PodStorage, tenantId: string, resourceId: string
   const days = requireInt(input.days, "days", 28, 7, 90);
   const hash = await propertyHash();
   const scope = [tenantId, ...(resourceId ? [resourceId] : [])];
-  const zeroDays = `FROM ms_coverage WHERE tenant_id = ?${resourceId ? " AND resource_id = ?" : ""} AND source = ? AND status = 'zero' AND window_start = window_end`;
+  // Coverage does not record its search type, so a zero counts only where every Search Console schedule is for web.
+  const zeroDays = `FROM ms_coverage c WHERE tenant_id = ?${resourceId ? " AND resource_id = ?" : ""} AND source = ? AND status = 'zero' AND window_start = window_end
+    AND NOT EXISTS (SELECT 1 FROM ms_collector_schedules s
+      WHERE s.tenant_id = c.tenant_id AND s.resource_id = c.resource_id AND s.connector = 'gsc' AND s.search_type <> '${SEARCH_TYPE}')`;
   let windowEnd = input.windowEnd?.trim();
   if (windowEnd) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(windowEnd) || !Number.isFinite(Date.parse(windowEnd)) || shiftDay(windowEnd, 0) !== windowEnd) {
@@ -246,13 +249,13 @@ export async function searchBreakdown(db: PodStorage, input: SearchBreakdownInpu
   const base = {
     tenantId, resourceId, source: SOURCE, searchType: SEARCH_TYPE, by, period, basis: "identified_searches" as const, collectedDays, truncatedDays,
   };
-  if (!period) return { ...base, rows: [] };
+  if (!period) return { ...base, withheldRows: 0, rows: [] };
   // A row missing from a capped day is unknown, so capped periods cannot be compared row by row.
   const comparable = previous !== null && truncatedDays.current === 0 && truncatedDays.previous === 0;
   // `by` and `other` are the two literals checked above, never caller text.
   const ranked = (metrics: string) => `
     WITH ranked AS (
-      SELECT metric_id, window_start AS day, numerator, denominator,
+      SELECT metric_id, window_start AS day, dimensions_hash, numerator, denominator,
              json_extract(dimensions_json, '$.${by}') AS label, json_extract(dimensions_json, '$.${other}') AS related,
              ROW_NUMBER() OVER (PARTITION BY metric_id, window_start, dimensions_hash ORDER BY ${LATEST_FIRST}) AS place
       FROM ms_observations
@@ -264,21 +267,31 @@ export async function searchBreakdown(db: PodStorage, input: SearchBreakdownInpu
     )`;
   const res = await db
     .prepare(
-      `${ranked("'gsc_clicks', 'gsc_position'")}, periods AS (
-         SELECT label, metric_id, numerator, denominator, day >= ? AS is_current FROM ranked WHERE place = 1 AND label IS NOT NULL
+      `${ranked("'gsc_clicks', 'gsc_position'")}, paired AS (
+         SELECT label, day >= ? AS is_current,
+           MAX(CASE WHEN metric_id = 'gsc_clicks' THEN numerator END) AS clicks,
+           MAX(CASE WHEN metric_id = 'gsc_position' THEN denominator END) AS impressions,
+           MAX(CASE WHEN metric_id = 'gsc_position' THEN numerator END) AS weighted
+         FROM ranked WHERE place = 1 AND label IS NOT NULL GROUP BY day, dimensions_hash, label
+       ), grouped AS (
+         SELECT label,
+           SUM(CASE WHEN is_current THEN clicks ELSE 0 END) AS clicks,
+           SUM(CASE WHEN is_current THEN impressions ELSE 0 END) AS impressions,
+           SUM(CASE WHEN is_current THEN weighted ELSE 0 END) AS weighted,
+           SUM(CASE WHEN is_current THEN 0 ELSE clicks END) AS prev_clicks,
+           SUM(CASE WHEN is_current THEN 0 ELSE impressions END) AS prev_impressions,
+           SUM(CASE WHEN is_current THEN 0 ELSE weighted END) AS prev_weighted,
+           MAX(clicks IS NULL OR impressions IS NULL OR weighted IS NULL) AS incomplete
+         FROM paired GROUP BY label
        )
-       SELECT label,
-         SUM(CASE WHEN is_current AND metric_id = 'gsc_clicks' THEN numerator ELSE 0 END) AS clicks,
-         SUM(CASE WHEN is_current AND metric_id = 'gsc_position' THEN denominator ELSE 0 END) AS impressions,
-         SUM(CASE WHEN is_current AND metric_id = 'gsc_position' THEN numerator ELSE 0 END) AS weighted,
-         SUM(CASE WHEN NOT is_current AND metric_id = 'gsc_clicks' THEN numerator ELSE 0 END) AS prev_clicks,
-         SUM(CASE WHEN NOT is_current AND metric_id = 'gsc_position' THEN denominator ELSE 0 END) AS prev_impressions,
-         SUM(CASE WHEN NOT is_current AND metric_id = 'gsc_position' THEN numerator ELSE 0 END) AS prev_weighted
-       FROM periods GROUP BY label HAVING impressions > 0 ORDER BY impressions DESC, label ASC LIMIT ?`
+       SELECT *, (SELECT COUNT(*) FROM grouped WHERE incomplete) AS incomplete_labels
+       FROM grouped WHERE impressions > 0 ORDER BY incomplete ASC, impressions DESC, label ASC LIMIT ?`
     )
     .bind(tenantId, resourceId, SOURCE, period.previousStart, period.windowEnd, SEARCH_TYPE, period.windowStart, limit)
     .all<any>();
-  const rows = res.results || [];
+  // A label missing one of its paired values is withheld and counted, never shown with a partial sum.
+  const withheldRows = Number(res.results?.[0]?.incomplete_labels ?? 0);
+  const rows = (res.results || []).filter((row) => !row.incomplete);
 
   const related = new Map<string, string>();
   if (rows.length > 0) {
@@ -299,6 +312,7 @@ export async function searchBreakdown(db: PodStorage, input: SearchBreakdownInpu
 
   return {
     ...base,
+    withheldRows,
     rows: rows.map((r) => ({
       [by]: String(r.label),
       [by === "page" ? "topQuery" : "topPage"]: related.get(r.label) ?? null,
